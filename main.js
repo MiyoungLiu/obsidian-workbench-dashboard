@@ -161,8 +161,8 @@ function collectState(files) {
 }
 // ---------- 查询 ----------
 function byDue(a, b) {
-  const ad = a.due || "9999-12-31";
-  const bd = b.due || "9999-12-31";
+  const ad = a.due || a.scheduled || "9999-12-31";
+  const bd = b.due || b.scheduled || "9999-12-31";
   return ad === bd ? 0 : ad < bd ? -1 : 1;
 }
 function queryToday(state, today = todayStr()) {
@@ -170,7 +170,12 @@ function queryToday(state, today = todayStr()) {
 }
 function queryNext7(state, today = todayStr()) {
   const end = addDays(today, 7);
-  return state.tasks.filter((t) => !t.done && t.due && t.due > today && t.due <= end).sort(byDue);
+  return state.tasks.filter((t) => {
+    if (t.done) return false;
+    if ((t.due && t.due <= today) || (t.scheduled && t.scheduled <= today)) return false;
+    const date = t.due || t.scheduled;
+    return date && date > today && date <= end;
+  }).sort(byDue);
 }
 function queryUnscheduled(state) {
   return state.tasks.filter((t) => !t.done && !t.due && !t.scheduled);
@@ -311,6 +316,37 @@ function kanbanBoard(state, path) {
   });
   return sections;
 }
+function monthsBefore(yyyyMmDd, months) {
+  const [y, m, d] = String(yyyyMmDd).split("-").map(Number);
+  const target = new Date(y, m - 1 - months, 1);
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  return dateStr(new Date(target.getFullYear(), target.getMonth(), Math.min(d, lastDay)));
+}
+function isArchiveHeading(h) {
+  return /^(archive|archived|归档|已归档)$/i.test(String(h || "").trim());
+}
+function isDoneHeading(h) {
+  return /^(已完成|完成|done|completed)$/i.test(String(h || "").trim());
+}
+function manualBoardView(sections, opts) {
+  const list = Array.isArray(sections) ? sections : [];
+  const showAll = !!(opts && opts.showAll);
+  const cutoff = (opts && opts.cutoff) ? String(opts.cutoff) : "";
+  const countDone = (arr) => arr.reduce((n, sec) => n + ((sec.tasks || []).filter((t) => t.done).length), 0);
+  const totalDone = countDone(list);
+  if (showAll) return { sections: list, totalDone, visibleDone: totalDone, hidden: 0, cutoff };
+  const out = [];
+  let visibleDone = 0;
+  for (const sec of list) {
+    const heading = String(sec.heading || "");
+    if (isArchiveHeading(heading)) continue;
+    let tasks = (sec.tasks || []).slice();
+    if (isDoneHeading(heading)) tasks = tasks.filter((t) => !t.done || !cutoff || !t.doneDate || t.doneDate >= cutoff);
+    visibleDone += tasks.filter((t) => t.done).length;
+    out.push({ heading: sec.heading, tasks });
+  }
+  return { sections: out, totalDone, visibleDone, hidden: Math.max(0, totalDone - visibleDone), cutoff };
+}
 // 卡片墙：文件夹白名单（前缀匹配，含该目录下所有子目录）
 const CARD_FOLDERS = [
   "0-收件箱", "项目文档",
@@ -409,7 +445,22 @@ function setDue(text, ref, date) {
   lines[i] = line;
   return { ok: true, text: rejoin(text, lines), changed: line !== ref };
 }
-function setTaskText(text, ref, desc, tags, due) {
+function setScheduled(text, ref, date) {
+  const lines = text.split(/\r?\n/);
+  const i = findIdx(text, ref);
+  if (i < 0) return { ok: false, error: "stale" };
+  let line = lines[i];
+  if (date) {
+    line = /⏳\s*\d{4}-\d{2}-\d{2}/.test(line)
+      ? line.replace(/⏳\s*\d{4}-\d{2}-\d{2}/, "⏳ " + date)
+      : line.trimEnd() + " ⏳ " + date;
+  } else {
+    line = line.replace(/\s*⏳\s*\d{4}-\d{2}-\d{2}/, "").trimEnd();
+  }
+  lines[i] = line;
+  return { ok: true, text: rejoin(text, lines), changed: line !== ref };
+}
+function setTaskText(text, ref, desc, tags, due, scheduled) {
   const lines = text.split(/\r?\n/);
   const i = findIdx(text, ref);
   if (i < 0) return { ok: false, error: "stale" };
@@ -422,6 +473,7 @@ function setTaskText(text, ref, desc, tags, due) {
   const doneMark = (lines[i].match(/✅\s*\d{4}-\d{2}-\d{2}/) || [])[0];
   if (doneMark) rest += " " + doneMark;
   if (due) rest += " 📅 " + due;
+  if (scheduled) rest += " ⏳ " + scheduled;
   rest = rest.replace(/\s+/g, " ").trim();
   if (!rest) return { ok: true, text, changed: false };
   const newLine = m3[1] + rest;
@@ -476,7 +528,7 @@ function weekStart(yyyyMmDd) {
 function queryOverdue(state, today) { if (!today) today = todayStr(); return state.tasks.filter((t) => !t.done && t.due && t.due < today); }
 function todayStats(state, today) {
   if (!today) today = todayStr();
-  const open = state.tasks.filter((t) => !t.done && t.due && t.due <= today).length;
+  const open = queryToday(state, today).length;
   const done = state.tasks.filter((t) => t.done && t.doneDate === today).length;
   const overdue = state.tasks.filter((t) => !t.done && t.due && t.due < today).length;
   const rate = open + done > 0 ? Math.round((done / (open + done)) * 100) : 0;
@@ -486,13 +538,15 @@ function weekStats(state, today) {
   if (!today) today = todayStr();
   const ws = weekStart(today);
   const we = addDays(ws, 6);
-  // done = 本周勾选完成；open = 截止日 ≤ 本周日且未完成（含全部超期欠账）
-  // total = done + open，与今日口径同构：补勾旧账涨分子也涨不了比例，今天/本周未完成必压分母
-  const done = state.tasks.filter((t) => t.done && t.doneDate && t.doneDate >= ws && t.doneDate <= we).length;
-  const open = state.tasks.filter((t) => !t.done && t.due && t.due <= we).length;
-  const total = done + open;
-  const rate = total > 0 ? Math.round((done / total) * 100) : 0;
-  return { done, total, open, rate, ws, we };
+  // 分子分母必须同口径：本周到期任务里完成了多少；额外完成单独展示。
+  const doneTasks = state.tasks.filter((t) => t.done && t.doneDate && t.doneDate >= ws && t.doneDate <= we);
+  const dueTasks = state.tasks.filter((t) => t.due && t.due >= ws && t.due <= we);
+  const dueDone = dueTasks.filter((t) => t.done).length;
+  const done = doneTasks.length;
+  const total = dueTasks.length;
+  const extraDone = doneTasks.filter((t) => !(t.due && t.due >= ws && t.due <= we)).length;
+  const rate = total > 0 ? Math.round((dueDone / total) * 100) : 0;
+  return { done, total, dueDone, extraDone, rate, ws, we };
 }
 function heatmap(state, today, weeks) {
   if (!today) today = todayStr();
@@ -528,22 +582,43 @@ function stageOf(t) {
   if (tags.includes("待办")) return "todo";
   return "todo";
 }
+function projectStageLabel(t, stages) {
+  const names = (Array.isArray(stages) ? stages : DEFAULT_PROJ_STAGES)
+    .map((s) => String(s && s.name || "").trim())
+    .filter((s) => s);
+  const doneName = names.find((s) => s === "已完成") || names[names.length - 1] || "已完成";
+  if (t && t.done) return doneName;
+  const tags = (t && Array.isArray(t.tags)) ? t.tags : [];
+  return names.find((s) => s !== doneName && tags.includes(s))
+    || names.find((s) => s !== doneName)
+    || "待办";
+}
 function filterByStage(tasks, stage) {
   if (stage === "all") return tasks.slice();
   return tasks.filter((t) => stageOf(t) === stage);
 }
 function calendarRange(tasks, start, end) {
   const cells = [];
-  for (let d = start; d <= end; d = addDays(d, 1)) cells.push({ date: d, tasks: tasks.filter((t) => t.due === d) });
+  for (let d = start; d <= end; d = addDays(d, 1)) cells.push({ date: d, tasks: tasks.filter((t) => t.scheduled === d || t.due === d) });
   return cells;
 }
 function ganttRows(tasks) {
-  const dated = tasks.filter((t) => t.due);
-  if (!dated.length) return { rows: [], start: null, end: null };
-  const ds = dated.map((t) => t.due).sort();
-  const start = ds[0];
-  const end = ds[ds.length - 1];
-  const rows = dated.map((t) => ({ file: t.file, desc: t.desc, start: start, end: t.due, done: t.done, stage: stageOf(t) })).sort((a, b) => (a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+  const rows = [];
+  for (const t of tasks) {
+    if (!t.scheduled && !t.due) continue;
+    let start, end;
+    if (t.scheduled && t.due) {
+      start = t.scheduled <= t.due ? t.scheduled : t.due;
+      end = t.scheduled <= t.due ? t.due : t.scheduled;
+    } else {
+      start = end = t.scheduled || t.due;
+    }
+    rows.push({ file: t.file, desc: t.desc, start, end, due: t.due || null, scheduled: t.scheduled || null, done: t.done, stage: stageOf(t) });
+  }
+  if (!rows.length) return { rows: [], start: null, end: null };
+  rows.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+  const start = rows.reduce((min, r) => (r.start < min ? r.start : min), rows[0].start);
+  const end = rows.reduce((max, r) => (r.end > max ? r.end : max), rows[0].end);
   return { rows, start, end };
 }
 
@@ -699,7 +774,7 @@ function inspGroup(list) {
   return out;
 }
 function parseInspoTags(str) {
-  return String(str || "").split(/[,，\s]+/).map((x) => x.trim()).filter((x) => x);
+  return String(str || "").split(/[,，\s]+/).map((x) => x.trim().replace(/^#+/, "")).filter((x) => x);
 }
 // ---------- 灵感 → vault Markdown（v2-T12：一条灵感一个 .md 文件）----------
 const INSPO_COL_CN = { inbox: "收集箱", eval: "评估中", doing: "进行中", done: "已完成", dropped: "已放弃" };
@@ -781,6 +856,95 @@ function inspFilePath(dir, id, title) {
   const d = (dir || "1-灵感").replace(/\/+$/, "");
   return d + "/" + inspName(id, title) + ".md";
 }
+function fmSet(lines, key, value) {
+  const idx = lines.findIndex((l) => l.split(":")[0].trim() === key);
+  if (idx >= 0) lines[idx] = key + ": " + value;
+  else lines.push(key + ": " + value);
+}
+function fmSetAny(lines, keys, value) {
+  for (const key of keys) {
+    if (lines.some((l) => l.split(":")[0].trim() === key)) { fmSet(lines, key, value); return; }
+  }
+  fmSet(lines, keys[0], value);
+}
+function stageSectionBounds(lines, stageCn) {
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t === "## " + stageCn || t === "### " + stageCn) { start = i; break; }
+  }
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^#{2,3}\s/.test(lines[i])) { end = i; break; }
+  }
+  return { start, end };
+}
+function appendRecordLines(body, stageCn, prevVal, nextVal) {
+  const oldLines = new Set(String(prevVal || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  const missing = String(nextVal || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !oldLines.has(l));
+  if (!missing.length) return body;
+  const lines = body.split(/\r?\n/);
+  const bounds = stageSectionBounds(lines, stageCn);
+  if (!bounds) {
+    const trimmed = body.replace(/\s+$/, "");
+    return (trimmed ? trimmed + "\n\n" : "") + "## " + stageCn + "\n" + missing.join("\n") + "\n";
+  }
+  const content = lines.slice(bounds.start + 1, bounds.end);
+  const onlyPlaceholder = content.every((l) => !l.trim() || l.trim() === "（暂无）");
+  if (onlyPlaceholder) {
+    lines.splice(bounds.start + 1, bounds.end - bounds.start - 1, "", ...missing, "");
+  } else {
+    let insert = bounds.end;
+    while (insert > bounds.start + 1 && !lines[insert - 1].trim()) insert--;
+    lines.splice(insert, 0, ...missing);
+  }
+  return lines.join("\n");
+}
+function inspUpdateFile(text, it, today, stageNames) {
+  if (!today) today = todayStr();
+  it = normalizeInspo(it);
+  const old = parseInspoFile(text, stageNames);
+  const colCn = INSPO_COL_CN[it.col] || "收集箱";
+  const tags = Array.isArray(it.tags) && it.tags.length ? it.tags : (old.tags && old.tags.length ? old.tags : ["灵感"]);
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  const fmLines = m ? m[1].split(/\r?\n/) : [];
+  fmSetAny(fmLines, ["灵感名称", "标题"], it.title || old.title || "（无标题）");
+  fmSet(fmLines, "状态", colCn);
+  fmSet(fmLines, "标签", "[" + tags.join(", ") + "]");
+  fmSet(fmLines, "创建日期", it.created || old.created || today);
+  fmSet(fmLines, "星标", it.starred ? "是" : "否");
+  if (it.id) fmSet(fmLines, "id", it.id);
+  if (!fmLines.some((l) => l.split(":")[0].trim() === "inspo")) fmSet(fmLines, "inspo", "1");
+  if (it.launched || fmLines.some((l) => l.split(":")[0].trim() === "已立项")) fmSet(fmLines, "已立项", it.launched || "");
+  const fm = ["---", ...fmLines, "---", ""].join("\n");
+  let body = m ? text.slice(m[0].length) : text;
+  if (old.col !== it.col) body = appendStageRecord(body, colCn, "- " + today + " 移入" + colCn);
+  const stgs = Array.isArray(stageNames) && stageNames.length ? stageNames : INSPO_STAGES;
+  const recs = it.records || {};
+  const oldRecs = old.records || {};
+  for (const st of stgs) {
+    if (recs[st] && recs[st] !== oldRecs[st]) body = appendRecordLines(body, st, oldRecs[st] || "", recs[st]);
+  }
+  return fm + body;
+}
+function appendStageRecord(body, stageCn, line) {
+  if (!line || body.includes(line)) return body;
+  return appendRecordLines(body, stageCn, "", line);
+}
+function inspoChanged(a, b) {
+  if (!a || !b) return true;
+  const A = normalizeInspo(a), B = normalizeInspo(b);
+  const recKey = (r) => Object.keys(r || {}).sort().map((k) => k + ":" + String(r[k] || "")).join("\u0002");
+  return A.title !== B.title
+    || A.tags.join("\u0001") !== B.tags.join("\u0001")
+    || A.desc !== B.desc
+    || A.col !== B.col
+    || A.created !== B.created
+    || !!A.starred !== !!B.starred
+    || A.launched !== B.launched
+    || recKey(A.records) !== recKey(B.records);
+}
 
 
 
@@ -833,7 +997,7 @@ function launchProjectPayload(clean, inspId, today, stages) {
   }
   return { path: "项目文档/" + c + "项目看板.md", fm: fm, tpl: parts.join("\n") };
 }
-const lib = { pad2, dateStr, todayStr, addDays, lunarCN, parseTaskLine, parseTasksForFile, noteInfo, collectState, queryToday, queryNext7, queryTodayDone, queryUnscheduled, querySuperBoard, kanbanBoard, CARD_FOLDERS, cardWall, toggleDone, setStage, setDue, moveCard, setTaskText, removeTaskLine, clearStage, weekStart, queryOverdue, todayStats, weekStats, heatmap, appendTaskLine, stageOf, filterByStage, calendarRange, ganttRows, noteDateOf, noteYearHeatmap, taskYearHeatmap, countdownStats, weekTrend, streak, isoYearWeek, projectMeta, INSPO_COLS, INSPO_COL_IDS, normalizeInspo, inspAdd, inspMove, inspStar, inspDelete, inspGroup, parseInspoTags, INSPO_COL_CN, inspColFromCn, inspName, inspIdFromName, INSPO_STAGES, inspFileContent, parseInspoFile, inspFilePath, projectTagsOf, AUTO_BOARD_COL, AUTO_BOARD_EXCLUDE, queryAutoTasks, queryAutoDoneTasks, autoBoard, queryTagBoard, discoverTagBoards, DEFAULT_PROJ_STAGES, DEFAULT_INSPO_STAGES, normStages, enabledStages, stageBoard, inspoStageNames, setStageAny, clearStageAny, inspSlug, launchProjectPayload };
+const lib = { pad2, dateStr, todayStr, addDays, lunarCN, parseTaskLine, parseTasksForFile, noteInfo, collectState, queryToday, queryNext7, queryTodayDone, queryUnscheduled, querySuperBoard, kanbanBoard, monthsBefore, manualBoardView, CARD_FOLDERS, cardWall, toggleDone, setStage, setDue, setScheduled, moveCard, setTaskText, removeTaskLine, clearStage, weekStart, queryOverdue, todayStats, weekStats, heatmap, appendTaskLine, stageOf, projectStageLabel, filterByStage, calendarRange, ganttRows, noteDateOf, noteYearHeatmap, taskYearHeatmap, countdownStats, weekTrend, streak, isoYearWeek, projectMeta, INSPO_COLS, INSPO_COL_IDS, normalizeInspo, inspAdd, inspMove, inspStar, inspDelete, inspGroup, parseInspoTags, INSPO_COL_CN, inspColFromCn, inspName, inspIdFromName, INSPO_STAGES, inspFileContent, parseInspoFile, inspUpdateFile, inspoChanged, inspFilePath, projectTagsOf, AUTO_BOARD_COL, AUTO_BOARD_EXCLUDE, queryAutoTasks, queryAutoDoneTasks, autoBoard, queryTagBoard, discoverTagBoards, DEFAULT_PROJ_STAGES, DEFAULT_INSPO_STAGES, normStages, enabledStages, stageBoard, inspoStageNames, setStageAny, clearStageAny, inspSlug, launchProjectPayload };
 const VIEW_TYPE = "workbench-dashboard";
 // 手动看板（物理栏；拖拽 = 跨 ## 移动整行任务）
 const MANUAL_BOARDS = [
@@ -841,14 +1005,14 @@ const MANUAL_BOARDS = [
   { title: "私人日程看板", file: "私人日程看板.md" },
 ];
 const WD = ["日","一","二","三","四","五","六"];
-function ringSVG(pct, size) {
+function ringSVG(pct, size, label) {
   size = size || 54;
   const r = (size - 8) / 2; const cx = size / 2; const circ = 2 * Math.PI * r;
   const off = circ * (1 - Math.max(0, Math.min(100, pct)) / 100);
   return ["<svg class=\"wb-ring\" width=\"" + size + "\" height=\"" + size + "\" viewBox=\"0 0 " + size + " " + size + "\">",
     "<circle class=\"wb-ring-track\" cx=\"" + cx + "\" cy=\"" + cx + "\" r=\"" + r + "\" fill=\"none\" stroke-width=\"5\"/>",
     "<circle class=\"wb-ring-fill\" cx=\"" + cx + "\" cy=\"" + cx + "\" r=\"" + r + "\" fill=\"none\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-dasharray=\"" + circ + "\" stroke-dashoffset=\"" + off + "\" transform=\"rotate(-90 " + cx + " " + cx + ")\"/>",
-    "<text class=\"wb-ring-txt\" x=\"50%\" y=\"50%\" text-anchor=\"middle\" dominant-baseline=\"central\">" + pct + "%</text></svg>"]
+    "<text class=\"wb-ring-txt\" x=\"50%\" y=\"50%\" text-anchor=\"middle\" dominant-baseline=\"central\">" + (label != null ? label : pct + "%") + "</text></svg>"]
     .join("");
 }
 function relTime(ms) {
@@ -1001,6 +1165,26 @@ const CSS = `
 @media(max-width:1280px){ .wb-home-card[data-mod="pulse"]{ --c:3; } .wb-home-card[data-mod="countdown"],.wb-home-card[data-mod="pomo"]{ --c:1; } .wb-home-card[data-mod="capture"]{ --c:4; } .wb-home-card[data-mod="taskheat"],.wb-home-card[data-mod="noteheat"]{ --c:2; } .wb-home-card[data-mod="weektrend"]{ --c:2; } }
 @media(max-width:900px){ .wb-home-card{ --c:2 !important; } .wb-home-card[data-mod="pulse"]{ --c:2; } .wb-home-card[data-mod="capture"]{ --c:2; } }
 @media(max-width:620px){ .wb-home-card{ --c:1 !important; --r:1 !important; } .wb-home-card{ min-height:150px; } }
+/* 容器宽度驱动：右侧栏/窄屏不能只依赖窗口 media query */
+.wb-home-row[data-cols="3"] .wb-home-card[data-mod="capture"]{ --c:2; }
+.wb-home-row[data-cols="3"] .wb-home-card[data-mod="weektrend"]{ --c:3; }
+.wb-home-row[data-cols="2"] .wb-home-card[data-mod="capture"],
+.wb-home-row[data-cols="2"] .wb-home-card[data-mod="taskheat"],
+.wb-home-row[data-cols="2"] .wb-home-card[data-mod="noteheat"],
+.wb-home-row[data-cols="2"] .wb-home-card[data-mod="weektrend"]{ --c:2; }
+.wb-home-row[data-cols="1"] .wb-home-card{ --c:1 !important; --r:1 !important; }
+.wb-row-pulse[data-cols="3"] .wb-home-card[data-mod="pulse"],
+.wb-row-pulse[data-cols="2"] .wb-home-card[data-mod="pulse"],
+.wb-row-pulse[data-cols="1"] .wb-home-card[data-mod="pulse"]{ grid-column:1 / -1; grid-row:1; }
+.wb-row-pulse[data-cols="3"] .wb-list-card{ grid-row:2; }
+.wb-row-pulse[data-cols="3"] .wb-list-tall{ grid-column:1 / -1; grid-row:3; height:auto; min-height:0; overflow-y:auto; }
+.wb-row-pulse[data-cols="2"] .wb-list-card{ height:var(--wb-list-h,var(--wb-row-h,210px)); }
+.wb-row-pulse[data-cols="2"] .wb-list-card[data-list="today"]{ grid-column:1; grid-row:2; }
+.wb-row-pulse[data-cols="2"] .wb-list-card[data-list="next7"]{ grid-column:2; grid-row:2; }
+.wb-row-pulse[data-cols="2"] .wb-list-card[data-list="done"]{ grid-column:1 / -1; grid-row:3; }
+.wb-row-pulse[data-cols="2"] .wb-list-tall{ grid-column:1 / -1; grid-row:4; height:auto; min-height:0; overflow-y:auto; }
+.wb-row-pulse[data-cols="1"] .wb-list-card{ grid-column:1 / -1; grid-row:auto; height:auto; min-height:120px; max-height:none; overflow-y:auto; }
+.wb-row-pulse[data-cols="1"] .wb-list-tall{ grid-column:1 / -1; grid-row:auto; height:auto; min-height:120px; }
 .wb-card-h{ display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .wb-card-t{ font-size:13px; font-weight:700; color:var(--text); letter-spacing:.02em; }
 .wb-card-sub{ font-size:11px; color:var(--muted); }
@@ -1065,13 +1249,13 @@ const CSS = `
 .wb-wt-lb{ font-size:10px; color:var(--muted); white-space:nowrap; }
 .wb-wt-foot{ display:flex; align-items:center; justify-content:space-between; font-size:11px; color:var(--muted); }
 .wb-wt-foot .wb-wt-streak{ color:var(--accent2); font-weight:600; }
-.wb-toolbar{ display:flex; gap:7px; margin-left:10px; }
+.wb-toolbar{ display:flex; flex-wrap:wrap; gap:7px; margin-left:10px; }
 .wb-tb-btn{ cursor:pointer; display:flex; align-items:center; gap:6px; font-size:13px; font-weight:600; padding:7px 14px; border-radius:9px; border:1px solid var(--border); color:var(--muted); user-select:none; background:var(--panel2); transition:all .12s; }
 .wb-tb-btn:hover{ color:var(--accent); border-color:var(--accent); background:color-mix(in srgb, var(--accent) 12%, var(--panel2)); transform:translateY(-1px); }
 .wb-tb-ic{ font-size:14px; }
 .wb-tb-lb{ }
-.wb-capture{ display:flex; align-items:center; gap:4px; }
-.wb-capture-inp{ font-size:12px; padding:4px 9px; border:1px solid var(--border); border-radius:7px; background:var(--panel2); color:var(--text); width:230px; }
+.wb-capture{ display:flex; align-items:center; gap:4px; min-width:0; max-width:100%; }
+.wb-capture-inp{ font-size:12px; padding:4px 9px; border:1px solid var(--border); border-radius:7px; background:var(--panel2); color:var(--text); width:230px; max-width:100%; min-width:120px; }
 .wb-capture-inp:focus{ outline:none; border-color:var(--accent); }
 .wb-capture-btn{ cursor:pointer; font-size:15px; font-weight:700; color:var(--accent); width:24px; height:24px; display:flex; align-items:center; justify-content:center; border-radius:6px; border:1px solid var(--border); user-select:none; }
 .wb-capture-btn:hover{ background:var(--accent); color:var(--bg); border-color:var(--accent); }
@@ -1147,8 +1331,8 @@ const CSS = `
 .wb-gantt-bar{ position:absolute; top:2px; height:14px; border-radius:4px; cursor:pointer; }
 .wb-gantt-bar:hover{ filter:brightness(1.15); }
 .wb-empty.big{ font-size:13px; padding:30px; text-align:center; }
-.wb-tabs{ display:flex; align-items:center; gap:6px; margin:4px 0 6px; border-bottom:1px solid var(--border); padding-bottom:0; }
-.wb-tabs-l{ display:flex; gap:6px; align-items:center; }
+.wb-tabs{ display:flex; align-items:center; flex-wrap:wrap; row-gap:8px; gap:6px; margin:4px 0 6px; border-bottom:1px solid var(--border); padding-bottom:0; }
+.wb-tabs-l{ display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 .wb-tabs .wb-capture{ margin-left:auto; }
 .wb-tab{ cursor:pointer; display:flex; align-items:center; gap:5px; font-size:13px; padding:8px 14px; border-radius:8px 8px 0 0; color:var(--muted); border:1px solid transparent; border-bottom:none; user-select:none; }
 .wb-tab:hover{ color:var(--text); background:var(--panel); }
@@ -1160,6 +1344,9 @@ const CSS = `
 .wb-kbwrap.stg, .wb-kbwrap.nonstg{ border-left:3px solid var(--wb-pc, var(--accent)); }
 .wb-ktitle{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .wb-ktitle-t{ font-size:15px; }
+.wb-manual-toggle{ margin-left:auto; cursor:pointer; font-size:11px; font-weight:500; color:var(--accent); padding:2px 8px; border:1px solid var(--border); border-radius:6px; background:var(--panel2); user-select:none; }
+.wb-manual-toggle:hover{ border-color:var(--accent); }
+.wb-manual-hidden{ font-size:11px; font-weight:400; color:var(--muted); }
 .wb-ptag{ font-size:11px; font-weight:600; padding:2px 8px; border-radius:99px; }
 .wb-ptag.stg{ background:color-mix(in srgb, var(--wb-pc, var(--accent)) 22%, transparent); color:var(--wb-pc, var(--accent)); }
 .wb-ptag.nonstg{ background:var(--panel2); color:var(--text2); }
@@ -1259,6 +1446,8 @@ const CSS = `
 .wb-inspo-side{ width:180px; flex:none; background:var(--panel); border:1px solid var(--hair); border-radius:14px; padding:10px; display:flex; flex-direction:column; gap:4px; box-shadow:var(--shadow-sm); min-height:280px; }
 .wb-inspo-nav{ display:flex; align-items:center; gap:8px; padding:7px 10px; border-radius:9px; cursor:pointer; user-select:none; color:var(--text2); font-size:13px; }
 .wb-inspo-nav:hover{ background:var(--panel2); }
+.wb-inspo-nav-dim{ opacity:.58; }
+.wb-inspo-nav-dim:hover{ opacity:.9; }
 .wb-inspo-nav.on{ background:var(--panel2); color:var(--text); font-weight:600; }
 .wb-inspo-dot{ width:9px; height:9px; border-radius:50%; flex:none; background:var(--muted); }
 .wb-inspo-dot.star{ background:transparent; color:var(--accent2); font-size:13px; width:auto; }
@@ -1350,6 +1539,7 @@ function themeModal(m, theme) {
     if (fn) fn();
   };
 }
+const WB_TASK_MODAL_CSS = ".wb-mml{font-size:12px;color:var(--text-muted);margin-top:10px;}.wb-mmi{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--background-modifier-border);border-radius:6px;background:var(--background-primary);color:var(--text-normal);font-size:14px;margin-top:4px;}.wb-date-line{display:flex;align-items:center;gap:8px;}.wb-date-line .wb-mmi{flex:1;margin-top:0;}.wb-mmb{margin-top:14px;display:flex;justify-content:flex-end;gap:8px;}.wb-mmb2{margin-top:4px;display:flex;justify-content:flex-start;}.wb-mmlink{font-size:12px;color:var(--accent);cursor:pointer;user-select:none;flex:none;}.wb-tag-sug{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;}.wb-tag-sug-l{font-size:11px;color:var(--text-muted);}.wb-tag-chip{cursor:pointer;font-size:11px;padding:2px 8px;border:1px solid var(--background-modifier-border);border-radius:999px;background:var(--background-secondary);color:var(--text-normal);user-select:none;}.wb-tag-chip:hover{border-color:var(--interactive-accent);color:var(--interactive-accent);}.wb-tag-chip.on{background:var(--interactive-accent);border-color:var(--interactive-accent);color:#fff;}";
 class WorkbenchPlugin extends Plugin {
   theme = "a";
   areaH = {};
@@ -1791,6 +1981,7 @@ class WorkbenchView extends ItemView {
     this.state = null;
     this.bannerEl = null;
     this.inspoView = "board";
+    this._manualShowAll = false;
     this.title = (plugin && plugin.wbTitle) || "Lyra";
   }
   getViewType() { return VIEW_TYPE; }
@@ -1820,6 +2011,16 @@ class WorkbenchView extends ItemView {
     this.app.vault.off("modify", this._bump);
     this.app.vault.off("create", this._bump);
     this.app.vault.off("delete", this._bump);
+    this.app.vault.off("rename", this._bump);
+    this._fileCache = new Map();
+    this._fullDirty = true;
+    this._dirtyFiles = new Set();
+    this._lastPage = null;
+    this._stateSig = null;
+    this._starPose = null;
+    this._starSelectedPath = null;
+    this._captureDraft = "";
+    this._ccDraft = null;
     window.clearInterval(this._clock);
     this._lastDay = lib.todayStr();
     this._clock = window.setInterval(() => {
@@ -1841,14 +2042,21 @@ class WorkbenchView extends ItemView {
     this.root = this.contentEl.createDiv({ cls: "wb-root" });
     this.root.setAttribute("data-theme", this.plugin.theme);
     let timer = 0;
-    this._bump = (file) => {
-      if (!this.caresAbout(file)) return;
+    this._bump = (file, oldPath) => {
+      const paths = [file && file.path, oldPath].filter(Boolean);
+      if (!paths.length) this._fullDirty = true;
+      else {
+        const relevant = paths.filter((p) => this.caresAbout({ path: p }));
+        if (!relevant.length) return;
+        for (const p of relevant) this._dirtyFiles.add(p);
+      }
       window.clearTimeout(timer);
       timer = window.setTimeout(() => { this.refresh().catch((er) => this.catchRender(er)); }, 150);
     };
     this.app.vault.on("modify", this._bump);
     this.app.vault.on("create", this._bump);
     this.app.vault.on("delete", this._bump);
+    this.app.vault.on("rename", this._bump);
     this._jb = (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) { e.preventDefault(); this._quickJump(); } };
     document.addEventListener("keydown", this._jb, true);
     this.refresh().catch((er) => this.catchRender(er));
@@ -1860,6 +2068,7 @@ class WorkbenchView extends ItemView {
     this.app.vault.off("modify", this._bump);
     this.app.vault.off("create", this._bump);
     this.app.vault.off("delete", this._bump);
+    this.app.vault.off("rename", this._bump);
     window.clearInterval(this._clock);
     if (this._pomoTick) { clearInterval(this._pomoTick); this._pomoTick = null; }
     // 番茄钟计时器由 plugin 级单例持有：仅当没有其它工作台视图时停止，防止多视图的递减被打断
@@ -1916,16 +2125,46 @@ class WorkbenchView extends ItemView {
     return this.plugin.banner[t];
   }
   async gatherFiles() {
+    const cache = this._fileCache || (this._fileCache = new Map());
+    const dirty = this._dirtyFiles || (this._dirtyFiles = new Set());
+    const dirtyNow = new Set(dirty);
+    dirty.clear();
+    const fullNow = !!this._fullDirty;
+    this._fullDirty = false;
+    const eligible = this.app.vault.getMarkdownFiles().filter((f) => !f.path.split("/").some((s) => s.startsWith(".") || s === "docs" || s === "_templates"));
+    const wanted = new Set(eligible.map((f) => f.path));
+    for (const p of Array.from(cache.keys())) if (!wanted.has(p)) cache.delete(p);
     const out = [];
-    for (const f of this.app.vault.getMarkdownFiles()) {
-      if (f.path.split("/").some((s) => s.startsWith(".") || s === "docs" || s === "_templates")) continue;
-      out.push({ path: f.path, text: await this.app.vault.read(f), mtime: f.stat.mtime });
+    for (const f of eligible) {
+      const cached = cache.get(f.path);
+      const needRead = fullNow || !cached || dirtyNow.has(f.path) || cached.mtime !== f.stat.mtime;
+      if (needRead) {
+        const text = await this.app.vault.read(f);
+        cache.set(f.path, { text, mtime: f.stat.mtime });
+      }
+      const c = cache.get(f.path);
+      out.push({ path: f.path, text: c.text, mtime: c.mtime });
     }
     return out;
   }
   render() {
     this._stopStarMap();
     const r = this.root;
+    const page = this.plugin.page || "home";
+    const samePage = this._lastPage === page;
+    const keepScroll = samePage && this.contentEl ? this.contentEl.scrollTop : 0;
+    const keepAreaScroll = {};
+    if (samePage && r) {
+      r.querySelectorAll(".wb-asroll[data-wb-id]").forEach((el) => {
+        if (el.dataset && el.dataset.wbId) keepAreaScroll[el.dataset.wbId] = el.scrollTop;
+      });
+    }
+    let focusKey = null, selStart = null, selEnd = null;
+    const ae = document.activeElement;
+    if (ae && r && r.contains(ae) && ae.getAttribute) {
+      focusKey = ae.getAttribute("data-wb-focus");
+      if (focusKey && typeof ae.selectionStart === "number") { selStart = ae.selectionStart; selEnd = ae.selectionEnd; }
+    }
     r.empty();
     r.setAttribute("data-glow", this.plugin.glow || "high");
     r.createEl("style", { text: CSS });
@@ -1933,7 +2172,6 @@ class WorkbenchView extends ItemView {
     this.renderBanner();
     this.renderHead();
     this.renderTabs();
-    const page = this.plugin.page || "home";
     if (page === "home") {
       this.renderOverview();
     } else if (page === "project") {
@@ -1945,6 +2183,25 @@ class WorkbenchView extends ItemView {
       this.renderInspo();
     }
     this.bindScrollChaining();
+    this._lastPage = page;
+    if (this.state) this._stateSig = this.dataSignature();
+    requestAnimationFrame(() => {
+      if (!this.root) return;
+      if (samePage && this.contentEl) this.contentEl.scrollTop = keepScroll;
+      if (samePage) {
+        this.root.querySelectorAll(".wb-asroll[data-wb-id]").forEach((el) => {
+          const top = el.dataset && keepAreaScroll[el.dataset.wbId];
+          if (typeof top === "number") el.scrollTop = top;
+        });
+      }
+      if (focusKey) {
+        const el = this.root.querySelector('[data-wb-focus="' + focusKey + '"]');
+        if (el) {
+          try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+          if (selStart != null && typeof el.setSelectionRange === "function") { try { el.setSelectionRange(selStart, selEnd); } catch (e) {} }
+        }
+      }
+    });
   }
   bindScrollChaining() {
     // 项目内滚动到边界后，把滚轮"接力"给外层页面，避免鼠标停在项目上就只能滚该项目
@@ -1968,36 +2225,61 @@ class WorkbenchView extends ItemView {
   }
   saveInspo() { this.plugin.saveInspoData(); }
   async inspoSave(fn) {
+    const prev = this.plugin._inspoQueue || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => this._inspoSaveNow(fn));
+    this.plugin._inspoQueue = run.catch(() => {});
+    return run;
+  }
+  async _inspoSaveNow(fn) {
     const app = this.app;
+    // 队列串行执行；每次写入前重新载入，连续操作或多视图都不会基于旧快照互相覆盖。
+    this.state = lib.collectState(await this.gatherFiles());
+    this.inspoItems = await this.loadInspoFiles();
     const old = (this.inspoItems || []).map((it) => Object.assign({}, it));
     const out = fn(old);
     const dir = (this.plugin.inspoDir || "1-灵感").replace(/\/+$/, "");
     if (!app.vault.getAbstractFileByPath(dir)) { const mkDir = app.vault.createFolder || app.vault.createDirectory; await mkDir.call(app.vault, dir); }
-    // 旧文件路径集合（用于找出被删除/改名的）
-    const oldFiles = new Set(old.map((it) => it.file).filter(Boolean));
-    // 遍历新列表：写每个灵感（新建或覆盖）
+    const stgNames = this.plugin.inspoStageNamesFor();
+    const oldById = new Map(old.filter((it) => it && it.id).map((it) => [it.id, it]));
+    const keepFiles = new Set();
     for (const it of out) {
-      const f = lib.inspFilePath(this.plugin.inspoDir || "1-灵感", it.id, it.title);
-      if (!it.file) it.file = f;
-      // 文件已存在 → modify；不存在 → create（vault.create 对已存在会抛错）
-      const existing = app.vault.getAbstractFileByPath(f);
-      const stgNames = this.plugin.inspoStageNamesFor();
-      if (existing) await app.vault.modify(existing, lib.inspFileContent(it, null, stgNames));
-      else await app.vault.create(f, lib.inspFileContent(it, null, stgNames));
-      oldFiles.delete(f);
-    }
-    // 删除旧列表里有、但新列表里没有的文件（被删的灵感）
-    for (const f of oldFiles) {
-      if (!out.some((o) => o.id && f.endsWith(o.id + ".md")) && app.vault.getAbstractFileByPath(f)) {
-        await app.vault.delete(app.vault.getAbstractFileByPath(f));
+      const prev = oldById.get(it.id);
+      if (prev) {
+        if (!it.file) it.file = prev.file || lib.inspFilePath(dir, it.id, it.title);
+        if (!lib.inspoChanged(prev, it)) { if (it.file) keepFiles.add(it.file); continue; }
+        let f = prev.file || lib.inspFilePath(dir, it.id, it.title);
+        let existing = app.vault.getAbstractFileByPath(f);
+        if (!existing) { f = lib.inspFilePath(dir, it.id, it.title); existing = app.vault.getAbstractFileByPath(f); }
+        if (existing) {
+          const text = await app.vault.read(existing);
+          const next = lib.inspUpdateFile(text, it, lib.todayStr(), stgNames);
+          if (next !== text) await app.vault.modify(existing, next);
+          it.file = f;
+        } else {
+          await app.vault.create(f, lib.inspFileContent(it, null, stgNames));
+          it.file = f;
+        }
+        keepFiles.add(it.file);
+        continue;
       }
+      let f = lib.inspFilePath(dir, it.id, it.title);
+      if (app.vault.getAbstractFileByPath(f)) f = dir + "/" + lib.inspName(it.id, it.title) + "__" + it.id + ".md";
+      it.file = f;
+      await app.vault.create(f, lib.inspFileContent(it, null, stgNames));
+      keepFiles.add(f);
+    }
+    const outIds = new Set(out.filter((it) => it && it.id).map((it) => it.id));
+    for (const prev of old) {
+      if (!prev || !prev.file || keepFiles.has(prev.file) || outIds.has(prev.id)) continue;
+      const f = app.vault.getAbstractFileByPath(prev.file);
+      if (!f) continue;
+      if (typeof app.vault.trash === "function") await app.vault.trash(f, true);
+      else await app.vault.delete(f);
     }
     // 反向同步：立项灵感的 col 变化（→done/→dropped）同步到其项目看板
-    const oldById = {};
-    for (const o of old) if (o && o.id) oldById[o.id] = o;
     for (const it of out) {
       if (!it || !it.launched) continue;
-      const o = oldById[it.id];
+      const o = oldById.get(it.id);
       const oldCol = o ? (o.col || "inbox") : "inbox";
       try {
         if (it.col === "done" && oldCol !== "done") await this.syncLaunchedProject(it, "done");
@@ -2059,7 +2341,26 @@ class WorkbenchView extends ItemView {
     this.state = lib.collectState(await this.gatherFiles());
     this.inspoItems = await this.loadInspoFiles();
     this.cleanupAreaH();
+    const sig = this.dataSignature();
+    if (this._stateSig === sig) return;
     this.render();
+  }
+  dataSignature() {
+    const page = this.plugin.page || "home";
+    const st = this.state || {};
+    const tasks = (st.tasks || []).map((t) => [t.file, t.lineIndex, t.ref, t.done ? 1 : 0, t.desc, (t.tags || []).join("\u0001"), t.due || "", t.scheduled || "", t.doneDate || ""]);
+    const notes = (st.notes || []).map((n) => [n.path, n.folder, n.name, n.date || "", n.excalidraw ? 1 : 0, n.mtime]);
+    const boards = Object.keys(st.files || {}).filter((p) => /项目看板\.md$/.test(p)).map((p) => [p, st.files[p]]);
+    const inspo = (this.inspoItems || []).map((it) => {
+      const n = lib.normalizeInspo(it);
+      const recs = Object.keys(n.records || {}).sort().map((k) => k + ":" + String(n.records[k] || "")).join("\u0002");
+      return [n.id, n.file, n.title, n.tags.join("\u0001"), n.desc, n.col, n.created, n.starred ? 1 : 0, n.launched, recs];
+    });
+    if (page === "project") return JSON.stringify({ page, tasks, boards });
+    if (page === "notes") return JSON.stringify({ page, notes });
+    if (page === "inspo") return JSON.stringify({ page, inspo });
+    const noteDates = (st.notes || []).map((n) => [n.path, lib.noteDateOf(n)]);
+    return JSON.stringify({ page, tasks, noteDates });
   }
   cleanupAreaH() {
     const areaH = this.plugin.areaH;
@@ -2099,8 +2400,8 @@ class WorkbenchView extends ItemView {
     const all = this.inspoItems || [];
     const wrap = this.pad.createDiv({ cls: "wb-inspo" });
     const side = wrap.createDiv({ cls: "wb-inspo-side" });
-    const mk = (id, label, dot, count) => {
-      const row = side.createDiv({ cls: "wb-inspo-nav" + ((this.plugin.inspoFilter || "all") === id ? " on" : "") });
+    const mk = (id, label, dot, count, dim) => {
+      const row = side.createDiv({ cls: "wb-inspo-nav" + ((this.plugin.inspoFilter || "all") === id ? " on" : "") + (dim ? " wb-inspo-nav-dim" : "") });
       if (dot) row.createSpan({ cls: "wb-inspo-dot", style: "background:" + dot });
       else row.createSpan({ cls: "wb-inspo-dot" + (id === "star" ? " star" : "") });
       const lb = row.createSpan({ text: label, cls: "wb-inspo-navlb" });
@@ -2112,7 +2413,7 @@ class WorkbenchView extends ItemView {
     const inspoCols = this.plugin.getInspoCols();
     const starred = norm.filter((it) => it.starred).length;
     mk("all", "全部", null, norm.length);
-    for (const col of inspoCols) if (col.enabled) mk(col.id, col.label, col.dot, norm.filter((it) => it.col === col.id).length);
+    for (const col of inspoCols) mk(col.id, col.label, col.dot, norm.filter((it) => it.col === col.id).length, !col.enabled);
     mk("star", "星标", null, starred);
     const main = wrap.createDiv({ cls: "wb-inspo-main" });
     const top = main.createDiv({ cls: "wb-inspo-top" });
@@ -2123,18 +2424,16 @@ class WorkbenchView extends ItemView {
     }
     top.createSpan({ text: "＋ 新建灵感收集", cls: "wb-btn wb-inspo-new" }).addEventListener("click", () => this.newInspoModal("inbox"));
     const filt = this.plugin.inspoFilter || "all";
-    const enabledIds = new Set(this.plugin.getInspoCols().filter((c) => c.enabled).map((c) => c.id));
     const visible = filt === "all"
-      ? norm.filter((it) => enabledIds.has(it.col))
+      ? norm
       : (filt === "star" ? norm.filter((it) => it.starred) : norm.filter((it) => it.col === filt));
     if (this.inspoView === "list") {
       this.inspoList(main, visible);
     } else {
       const grid = main.createDiv({ cls: "wb-inspo-grid" });
-      const enabledCols = inspoCols.filter((c) => c.enabled);
+      const enabledCols = inspoCols.filter((c) => c.enabled || c.id === filt || norm.some((it) => it.col === c.id));
       if (enabledCols.length) grid.style.gridTemplateColumns = "repeat(" + enabledCols.length + ", 1fr)";
-      for (const col of inspoCols) {
-        if (!col.enabled) continue;
+      for (const col of enabledCols) {
         const items = (filt === "all" ? norm.filter((it) => it.col === col.id) : (filt === "star" ? norm.filter((it) => it.col === col.id && it.starred) : (filt === col.id ? norm.filter((it) => it.col === col.id) : [])));
         const card = grid.createDiv({ cls: "wb-inspo-col" });
         if (col.dot) card.style.setProperty("--wb-inspo-c", col.dot);
@@ -2177,7 +2476,7 @@ class WorkbenchView extends ItemView {
     r.createSpan({ text: colInfo.label || it.col, cls: "wb-inspo-lc", style: "color:" + (colInfo.dot || "var(--muted)") });
     if (it.tags && it.tags.length) r.createSpan({ text: it.tags.map((t) => "#" + t).join(" "), cls: "wb-inspo-ltags" });
     const del = r.createSpan({ text: "删", cls: "wb-inspo-del" });
-    del.addEventListener("click", (e) => { e.stopPropagation(); this.inspoSave((list) => list.filter((x) => x.id !== it.id)); });
+    del.addEventListener("click", (e) => { e.stopPropagation(); this.inspoDelete(it); });
   }
   inspoCard(parent, it, col) {
     const c = parent.createDiv({ cls: "wb-inspo-card" });
@@ -2207,7 +2506,29 @@ class WorkbenchView extends ItemView {
     drop.addEventListener("click", (e) => { e.stopPropagation(); act("dropped"); });
     if (col === "dropped") { const rb = meta.createSpan({ text: "回收集箱", cls: "wb-inspo-act" }); rb.addEventListener("click", (e) => { e.stopPropagation(); act("inbox"); }); }
     const del = meta.createSpan({ text: "删", cls: "wb-inspo-del" });
-    del.addEventListener("click", (e) => { e.stopPropagation(); this.inspoSave((list) => list.filter((x) => x.id !== it.id)); });
+    del.addEventListener("click", (e) => { e.stopPropagation(); this.inspoDelete(it); });
+  }
+  inspoDelete(it) {
+    const m = new Modal(this.app);
+    m.setTitle("删除灵感");
+    m.onOpen = () => {
+      const c = m.contentEl;
+      c.createEl("style", { text: ".wb-del-msg{font-size:13px;line-height:1.6;color:var(--text-muted);margin:6px 0 14px;}.wb-del-btns{display:flex;justify-content:flex-end;gap:8px;}" });
+      c.createDiv({ cls: "wb-del-msg", text: "将把「" + (it.title || it.id) + "」移到系统回收站，之后可从回收站恢复。" });
+      const bb = c.createDiv({ cls: "wb-del-btns" });
+      const cb = bb.createEl("button", { text: "取消", cls: "mod-secondary", attr: { type: "button" } });
+      cb.addEventListener("click", () => m.close());
+      const ok = bb.createEl("button", { text: "移到回收站", cls: "mod-warning", attr: { type: "button" } });
+      ok.addEventListener("click", () => {
+        m.close();
+        this.inspoSave((list) => list.filter((x) => x.id !== it.id))
+          .then(() => new Notice("已移到回收站：" + (it.title || it.id)))
+          .catch((er) => new Notice("删除失败：" + String((er && er.message) || er)));
+      });
+      cb.focus();
+    };
+    themeModal(m, this.plugin.theme);
+    m.open();
   }
   async inspLaunch(it) {
     const app = this.app;
@@ -2312,15 +2633,20 @@ class WorkbenchView extends ItemView {
     const hasArt = !!b.file || !!b.dataUrl;
     if (hasArt) {
       if (b.file) {
-        const pdir = this.plugin.app.vault.configDir + "/plugins/workbench-dashboard";
-        this.plugin.app.vault.adapter.readBinary(pdir + "/" + b.file).then((buf) => {
-          if (!img.isConnected) return;
-          if (this._bannerURLs) URL.revokeObjectURL(this._bannerURLs[b.file]);
-          this._bannerURLs = this._bannerURLs || {};
-          this._bannerURLs[b.file] = URL.createObjectURL(new Blob([buf]));
-          img.src = this._bannerURLs[b.file];
+        const cache = this._bannerURLs || (this._bannerURLs = {});
+        if (cache[b.file]) {
+          img.src = cache[b.file];
           this.applyBannerTransform(img, b);
-        }).catch(() => { this._bannerURLs = this._bannerURLs || {}; });
+        } else {
+          const pdir = this.plugin.app.vault.configDir + "/plugins/workbench-dashboard";
+          this.plugin.app.vault.adapter.readBinary(pdir + "/" + b.file).then((buf) => {
+            const urls = this._bannerURLs || (this._bannerURLs = {});
+            const url = urls[b.file] || (urls[b.file] = URL.createObjectURL(new Blob([buf])));
+            if (!img.isConnected) return;
+            img.src = url;
+            this.applyBannerTransform(img, b);
+          }).catch(() => {});
+        }
       } else {
         img.src = b.dataUrl;
         this.applyBannerTransform(img, b);
@@ -2342,6 +2668,7 @@ class WorkbenchView extends ItemView {
           const pdir = this.plugin.app.vault.configDir + "/plugins/workbench-dashboard";
           const fileName = "banner-" + t + ".jpg";
           await this.plugin.app.vault.adapter.writeBinary(pdir + "/" + fileName, buf);
+          this._dropBannerURL(fileName);
           b.file = fileName; b.dataUrl = null; b.offsetY = 0; b.scale = 1;
           this.plugin.saveInspoData();
           this.render();
@@ -2356,6 +2683,7 @@ class WorkbenchView extends ItemView {
       reset.addEventListener("click", () => { b.offsetY = 0; b.scale = 1; this.applyBannerTransform(img, b); this.plugin.saveInspoData(); });
       const rm = ctl.createSpan({ text: "移除", cls: "wb-banner-btn" });
       rm.addEventListener("click", () => {
+        this._dropBannerURL(b.file);
         if (b.file) { const pdir = this.plugin.app.vault.configDir + "/plugins/workbench-dashboard"; try { this.plugin.app.vault.adapter.remove(pdir + "/" + b.file); } catch (e) {} }
         b.file = null; b.dataUrl = null; b.offsetY = 0; b.scale = 1;
         this.plugin.saveInspoData(); this.render();
@@ -2391,6 +2719,11 @@ class WorkbenchView extends ItemView {
         this._bannerZoomTimer = setTimeout(() => this.plugin.saveInspoData(), 300);
       });
     }
+  }
+  _dropBannerURL(name) {
+    if (!name || !this._bannerURLs || !this._bannerURLs[name]) return;
+    try { URL.revokeObjectURL(this._bannerURLs[name]); } catch (e) {}
+    delete this._bannerURLs[name];
   }
   applyBannerTransform(img, b) {
     if (img) img.style.transform = "translateY(" + (b.offsetY || 0) + "px) scale(" + (b.scale || 1) + ")";
@@ -2653,30 +2986,75 @@ class WorkbenchView extends ItemView {
       new Notice("创建失败：" + String((er && er.message) || er));
     }
   }
+  tagSuggestions() {
+    const out = [];
+    const seen = new Set();
+    const add = (x) => {
+      const v = String(x || "").replace(/^#/, "").trim();
+      if (!v || seen.has(v)) return;
+      seen.add(v);
+      out.push(v);
+    };
+    for (const p of lib.projectTagsOf(this.state || {})) add(p);
+    for (const s of this.plugin.getProjStagesEnabled()) if (s.name !== "已完成") add(s.name);
+    const counts = new Map();
+    for (const t of (this.state && this.state.tasks) || []) for (const tag of (t.tags || [])) counts.set(tag, (counts.get(tag) || 0) + 1);
+    const rest = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map((x) => x[0]);
+    for (const tag of rest) { if (out.length >= 16) break; add(tag); }
+    return out;
+  }
+  renderTagSuggestions(host, inputEl, tags) {
+    if (!tags || !tags.length) return;
+    const wrap = host.createDiv({ cls: "wb-tag-sug" });
+    wrap.createSpan({ text: "快捷标签", cls: "wb-tag-sug-l" });
+    for (const tag of tags) {
+      const chip = wrap.createSpan({ text: "#" + tag, cls: "wb-tag-chip" });
+      const sync = () => {
+        const cur = lib.parseInspoTags(inputEl.value);
+        chip.classList.toggle("on", cur.includes(tag));
+      };
+      sync();
+      inputEl.addEventListener("input", sync);
+      chip.addEventListener("click", () => {
+        const cur = lib.parseInspoTags(inputEl.value);
+        const next = cur.includes(tag) ? cur.filter((x) => x !== tag) : cur.concat(tag);
+        inputEl.value = next.join(", ");
+        sync();
+      });
+    }
+  }
   taskEditModal(t) {
     const app = this.app;
     const m = new Modal(app);
     m.setTitle("编辑任务");
     m.onOpen = () => {
       const c = m.contentEl;
-      c.createEl("style", { text: ".wb-mml{font-size:12px;color:var(--text-muted);margin-top:10px;}.wb-mmi{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--background-modifier-border);border-radius:6px;background:var(--background-primary);color:var(--text-normal);font-size:14px;margin-top:4px;}.wb-mmb{margin-top:14px;display:flex;justify-content:flex-end;gap:8px;}.wb-mmb2{margin-top:4px;display:flex;justify-content:flex-start;}.wb-mmlink{font-size:12px;color:var(--accent);cursor:pointer;user-select:none;}" });
+      c.createEl("style", { text: WB_TASK_MODAL_CSS });
       c.createDiv({ text: "任务内容", cls: "wb-mml" });
       const ti = c.createEl("input", { type: "text", cls: "wb-mmi" }); ti.value = t.desc;
       c.createDiv({ text: "截止时间", cls: "wb-mml" });
-      const dt = c.createEl("input", { type: "date", cls: "wb-mmi" }); dt.value = t.due || "";
-      const clr = c.createSpan({ text: "清除日期", cls: "wb-mmlink" });
+      const drow = c.createDiv({ cls: "wb-date-line" });
+      const dt = drow.createEl("input", { type: "date", cls: "wb-mmi" }); dt.value = t.due || "";
+      const clr = drow.createSpan({ text: "清除", cls: "wb-mmlink" });
+      c.createDiv({ text: "计划开始（可选）", cls: "wb-mml" });
+      const srow = c.createDiv({ cls: "wb-date-line" });
+      const st = srow.createEl("input", { type: "date", cls: "wb-mmi" }); st.value = t.scheduled || "";
+      const sclr = srow.createSpan({ text: "清除", cls: "wb-mmlink" });
       c.createDiv({ text: "标签（逗号分隔）", cls: "wb-mml" });
       const tg = c.createEl("input", { type: "text", cls: "wb-mmi" }); tg.value = (t.tags || []).join(", ");
+      this.renderTagSuggestions(c, tg, this.tagSuggestions());
       const save = () => {
         const desc = ti.value.trim();
         if (!desc) { new Notice("任务内容不能为空"); return; }
         const tags = lib.parseInspoTags(tg.value);
         const due = dt.value || null;
+        const scheduled = st.value || null;
         m.close();
-        this.apply(t.file, (text) => lib.setTaskText(text, t.ref, desc, tags, due));
+        this.apply(t.file, (text) => lib.setTaskText(text, t.ref, desc, tags, due, scheduled));
       };
       ti.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
       clr.addEventListener("click", () => { dt.value = ""; });
+      sclr.addEventListener("click", () => { st.value = ""; });
       const del = c.createEl("span", { text: "删除任务", cls: "wb-mmlink" });
       del.addEventListener("click", () => { m.close(); this.apply(t.file, (text) => lib.removeTaskLine(text, t.ref)); });
       const bb = c.createDiv({ cls: "wb-mmb" });
@@ -2693,22 +3071,29 @@ class WorkbenchView extends ItemView {
     m.setTitle("新建任务");
     m.onOpen = () => {
       const c = m.contentEl;
-      c.createEl("style", { text: ".wb-mml{font-size:12px;color:var(--text-muted);margin-top:10px;}.wb-mmi{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--background-modifier-border);border-radius:6px;background:var(--background-primary);color:var(--text-normal);font-size:14px;margin-top:4px;}.wb-mmb{margin-top:14px;display:flex;justify-content:flex-end;gap:8px;}" });
+      c.createEl("style", { text: WB_TASK_MODAL_CSS });
       c.createDiv({ text: "任务内容", cls: "wb-mml" });
       const ti = c.createEl("input", { type: "text", cls: "wb-mmi" }); ti.placeholder = "要做的事";
       c.createDiv({ text: "截止时间", cls: "wb-mml" });
-      const dt = c.createEl("input", { type: "date", cls: "wb-mmi" }); dt.value = lib.todayStr();
-      const clr = c.createSpan({ text: "清除日期", cls: "wb-mmlink" });
+      const drow = c.createDiv({ cls: "wb-date-line" });
+      const dt = drow.createEl("input", { type: "date", cls: "wb-mmi" }); dt.value = lib.todayStr();
+      const clr = drow.createSpan({ text: "清除", cls: "wb-mmlink" });
+      c.createDiv({ text: "计划开始（可选）", cls: "wb-mml" });
+      const srow = c.createDiv({ cls: "wb-date-line" });
+      const st = srow.createEl("input", { type: "date", cls: "wb-mmi" });
+      const sclr = srow.createSpan({ text: "清除", cls: "wb-mmlink" });
       c.createDiv({ text: "标签（逗号分隔）", cls: "wb-mml" });
       const tg = c.createEl("input", { type: "text", cls: "wb-mmi" }); tg.placeholder = "例如：工作, 学习";
+      this.renderTagSuggestions(c, tg, this.tagSuggestions());
       const go = () => {
         const v = ti.value.trim();
         if (!v) { new Notice("任务：内容为空"); return; }
         m.close();
-        this.addTaskLine(v, dt.value || null, tg.value);
+        this.addTaskLine(v, dt.value || null, tg.value, st.value || null);
       };
       ti.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
       clr.addEventListener("click", () => { dt.value = ""; });
+      sclr.addEventListener("click", () => { st.value = ""; });
       const bb = c.createDiv({ cls: "wb-mmb" });
       const cb = bb.createEl("button", { text: "取消", cls: "mod-secondary", attr: { type: "button" } }); cb.addEventListener("click", () => m.close());
       const ob = bb.createEl("button", { text: "新建", cls: "mod-cta", attr: { type: "button" } }); ob.addEventListener("click", go);
@@ -2717,7 +3102,7 @@ class WorkbenchView extends ItemView {
     themeModal(m, this.plugin.theme);
     m.open();
   }
-  async addTaskLine(desc, due, tagsStr) {
+  async addTaskLine(desc, due, tagsStr, scheduled) {
     const app = this.app;
     const today = lib.todayStr();
     const p = this.plugin.dailyDir + "/" + today + ".md";
@@ -2727,7 +3112,8 @@ class WorkbenchView extends ItemView {
     const tags = lib.parseInspoTags(tagsStr);
     const tagPart = tags.length ? " " + tags.map((x) => "#" + x).join(" ") : " #今日";
     const duePart = due ? " 📅 " + due : "";
-    const line = "- [ ] " + desc + tagPart + duePart;
+    const schedPart = scheduled ? " ⏳ " + scheduled : "";
+    const line = "- [ ] " + desc + tagPart + duePart + schedPart;
     await this.apply(p, (text) => { return { ok: true, text: text.replace(/\s*$/, "") + "\n" + line, changed: true }; });
     this.refresh().catch(() => {});
     this.banner("已新建任务：" + desc);
@@ -2739,10 +3125,14 @@ class WorkbenchView extends ItemView {
   renderCapture(h) {
     const cap = h.createSpan({ cls: "wb-capture" });
     const inp = cap.createEl("input", { type: "text", cls: "wb-capture-inp", placeholder: "快速捕获灵感：回车存入收集箱" });
+    inp.setAttribute("data-wb-focus", "capture");
+    inp.value = this._captureDraft || "";
+    inp.addEventListener("input", () => { this._captureDraft = inp.value; });
     const go = () => {
       const v = inp.value.trim();
       if (!v) return;
       inp.value = "";
+      this._captureDraft = "";
       this.captureInspo(v);
     };
     inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); go(); } });
@@ -2903,6 +3293,7 @@ class WorkbenchView extends ItemView {
   renderProjectList(sc, tasks) {
     if (!tasks.length) { sc.createDiv({ cls: "wb-empty big", text: "（无任务）" }); return; }
     const box = sc.createDiv({ cls: "wb-plist" });
+    const stageNames = this.plugin.getProjStagesEnabled().map((s) => s.name);
     const head = box.createDiv({ cls: "wb-plist-h" });
     head.createSpan({ text: "任务", cls: "wb-pl-d" });
     head.createSpan({ text: "状态", cls: "wb-pl-s" });
@@ -2915,11 +3306,14 @@ class WorkbenchView extends ItemView {
     });
     for (const t of sorted) {
       const row = box.createDiv({ cls: "wb-plist-r" + (t.done ? " done" : "") });
+      row.style.cursor = "pointer";
+      row.addEventListener("click", () => this.openNote(t.file));
       const d = row.createSpan({ cls: "wb-pl-d" });
       d.createSpan({ text: t.desc });
       const stg = lib.stageOf(t);
-      row.createSpan({ text: stg === "done" ? "已完成" : stg === "doing" ? "进行中" : "待办", cls: "wb-pl-s wb-stg-" + stg });
-      row.createSpan({ text: t.due ? t.due.slice(5) : "—", cls: "wb-pl-e" + (t.due && t.due < lib.todayStr() && !t.done ? " over" : "") });
+      row.createSpan({ text: lib.projectStageLabel(t, stageNames), cls: "wb-pl-s wb-stg-" + stg });
+      const dateText = t.due ? t.due.slice(5) : (t.scheduled ? "⏳ " + t.scheduled.slice(5) : "—");
+      row.createSpan({ text: dateText, cls: "wb-pl-e" + (t.due && t.due < lib.todayStr() && !t.done ? " over" : "") });
     }
   }
   renderProjectCal(sc, tasks) {
@@ -2952,7 +3346,11 @@ class WorkbenchView extends ItemView {
         cell.createSpan({ text: c.date.slice(8), cls: "wb-pcal-num" });
         for (const t of c.tasks) {
           const chip = cell.createDiv({ cls: "wb-pcal-task wb-stg-" + lib.stageOf(t) });
-          chip.createSpan({ text: t.desc, cls: "wb-pcal-td" });
+          const startOnly = t.scheduled === c.date && t.due !== c.date;
+          chip.createSpan({ text: (startOnly ? "⏳ " : "") + t.desc, cls: "wb-pcal-td" });
+          if (t.scheduled && t.due) chip.title = "计划 " + t.scheduled + " → 截止 " + t.due;
+          else if (startOnly) chip.title = "计划开始 " + c.date;
+          else if (t.due) chip.title = "截止 " + c.date;
           chip.addEventListener("click", () => this.openNote(t.file));
         }
       }
@@ -2964,7 +3362,7 @@ class WorkbenchView extends ItemView {
   }
   renderProjectGantt(sc, tasks) {
     const g = lib.ganttRows(tasks);
-    if (!g.rows.length) { sc.createDiv({ cls: "wb-empty big", text: "（无带截止日期的任务）" }); return; }
+    if (!g.rows.length) { sc.createDiv({ cls: "wb-empty big", text: "（无带计划/截止日期的任务）" }); return; }
     const total = this.daysBetween(g.start, g.end);
     const box = sc.createDiv({ cls: "wb-gantt" });
     const axis = box.createDiv({ cls: "wb-gantt-axis" });
@@ -2989,7 +3387,8 @@ class WorkbenchView extends ItemView {
       const bar = track.createDiv({ cls: "wb-gantt-bar wb-stg-" + r.stage + (r.done ? " done" : "") });
       bar.style.left = left + "%";
       bar.style.width = width + "%";
-      bar.title = r.desc + "  " + r.start + " ~ " + r.end;
+      const rangeText = r.start === r.end ? r.start : r.start + " ~ " + r.end;
+      bar.title = r.desc + "  " + rangeText;
       bar.addEventListener("click", () => this.openNote(r.file));
       // in-bar elapsed layer
       if (!r.done) {
@@ -3098,18 +3497,20 @@ class WorkbenchView extends ItemView {
   renderOverview() {
     // 顶部：今日概览 + 工作项（同一网格，仅待安排拉长到顶部）
     const top = this.pad.createDiv({ cls: "wb-home-row wb-row-pulse" });
+    top.setAttribute("data-cols", "4");
     const savedH = this.plugin.areaH && this.plugin.areaH["pulseRow"];
     if (savedH) top.style.setProperty("--wb-list-h", savedH + "px");
     this.renderPulse(this.homeCard(top, "pulse", "今日概览", "实时"));
     const s = this.state;
     const defs = [
-      { title: "今日", tasks: lib.queryToday(s), cls: "" },
-      { title: "未来 7 天", tasks: lib.queryNext7(s), cls: "" },
-      { title: "今日完成", tasks: lib.queryTodayDone(s), cls: "" },
-      { title: "待安排", tasks: lib.queryUnscheduled(s), cls: "wb-list-tall" },
+      { id: "today", title: "今日", tasks: lib.queryToday(s), cls: "" },
+      { id: "next7", title: "未来 7 天", tasks: lib.queryNext7(s), cls: "" },
+      { id: "done", title: "今日完成", tasks: lib.queryTodayDone(s), cls: "" },
+      { id: "unscheduled", title: "待安排", tasks: lib.queryUnscheduled(s), cls: "wb-list-tall" },
     ];
     for (const d of defs) {
       const col = top.createDiv({ cls: "wb-home-card wb-list-card " + d.cls });
+      col.setAttribute("data-list", d.id);
       col.createDiv({ cls: "wb-colh", text: d.title + " " + d.tasks.length });
       for (const t of d.tasks) this.renderTaskRow(col, t);
       if (!d.tasks.length) col.createDiv({ cls: "wb-empty", text: d.title === "今日完成" ? "今日尚无完成项 ☑" : d.title === "今日" ? "今日已清空 ☑" : "（空）" });
@@ -3118,11 +3519,13 @@ class WorkbenchView extends ItemView {
     this.addPulseRowHandle(top);
     // 第二行：倒计时 / 番茄钟 / 快速捕获
     const mid = this.pad.createDiv({ cls: "wb-home-row" });
+    mid.setAttribute("data-cols", "4");
     this.renderCountdown(this.homeCard(mid, "countdown"));
     this.renderPomodoroCard(this.homeCard(mid, "pomo"));
     this.renderCaptureCard(this.homeCard(mid, "capture"));
     // 底部：最近12周完成 + 笔记分布（一左一右）
     const bottom = this.pad.createDiv({ cls: "wb-home-row" });
+    bottom.setAttribute("data-cols", "4");
     this.renderHeat(this.homeCard(bottom, "taskheat", "Task分布"));
     const year = new Date().getFullYear();
     this.renderNoteHeat(this.homeCard(bottom, "noteheat", "笔记分布", year + " 年"));
@@ -3146,7 +3549,8 @@ class WorkbenchView extends ItemView {
     const MIN = 280, GAP = 14;
     let cols = Math.max(1, Math.min(4, Math.floor((width + GAP) / (MIN + GAP))));
     grid.style.setProperty("--wb-cols", String(cols));
-    const unit = Math.max(150, (width - GAP * (cols - 1)) / cols);
+    grid.setAttribute("data-cols", String(cols));
+    const unit = cols === 1 ? Math.min(240, Math.max(150, width)) : Math.max(150, (width - GAP * (cols - 1)) / cols);
     grid.style.setProperty("--wb-row-h", Math.round(unit) + "px");
   }
   addPulseRowHandle(rowEl) {
@@ -3204,13 +3608,23 @@ class WorkbenchView extends ItemView {
     body.createDiv({ text: "快速捕获灵感", cls: "wb-card-t" });
     const f1 = body.createDiv({ cls: "wb-cc-line" });
     const tInp = f1.createEl("input", { type: "text", cls: "wb-cc-name", placeholder: "灵感名称 *" });
+    const draft = this._ccDraft || (this._ccDraft = { name: "", tags: "", desc: "" });
+    tInp.setAttribute("data-wb-focus", "cc-name");
+    tInp.value = draft.name || "";
+    tInp.addEventListener("input", () => { draft.name = tInp.value; });
     const f2 = body.createDiv({ cls: "wb-cc-row" });
     const tagInp = f2.createEl("input", { type: "text", cls: "wb-cc-tags", placeholder: "标签（逗号分隔）" });
+    tagInp.setAttribute("data-wb-focus", "cc-tags");
+    tagInp.value = draft.tags || "";
+    tagInp.addEventListener("input", () => { draft.tags = tagInp.value; });
     const starInp = f2.createSpan({ text: "☆", cls: "wb-cc-star" });
     let starOn = false;
     starInp.addEventListener("click", () => { starOn = !starOn; starInp.textContent = starOn ? "★" : "☆"; starInp.classList.toggle("on", starOn); });
     const f3 = body.createDiv({ cls: "wb-cc-line" });
     const descInp = f3.createEl("textarea", { cls: "wb-cc-inp", placeholder: "在这里写下你的灵感想法、背景或备注…（可选）" });
+    descInp.setAttribute("data-wb-focus", "cc-desc");
+    descInp.value = draft.desc || "";
+    descInp.addEventListener("input", () => { draft.desc = descInp.value; });
     const go = () => {
       const v = tInp.value.trim();
       if (!v) { new Notice("请先填写灵感名称"); return; }
@@ -3218,6 +3632,7 @@ class WorkbenchView extends ItemView {
       const desc = descInp.value.trim();
       const capturedStar = starOn;
       tInp.value = ""; tagInp.value = ""; descInp.value = ""; starOn = false; starInp.textContent = "☆"; starInp.classList.remove("on");
+      draft.name = ""; draft.tags = ""; draft.desc = "";
       this.captureInspo(v, tags, desc, capturedStar);
     };
     descInp.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go(); } });
@@ -3454,20 +3869,25 @@ class WorkbenchView extends ItemView {
       { n: ts.open, label: "今日待办", cls: "" },
       { n: ts.done, label: "今日完成", cls: "good" },
       { n: ts.overdue, label: "超期", cls: ts.overdue ? "danger" : "" },
-      { n: ws.done + "/" + ws.total, label: "本周完成", cls: "" },
+      { n: ws.done, label: "本周完成", cls: "" },
     ];
     for (const it of stats) {
       const cell = top.createDiv({ cls: "wb-stat " + it.cls });
       cell.createDiv({ text: String(it.n), cls: "wb-stat-n" });
       cell.createDiv({ text: it.label, cls: "wb-stat-l" });
+      if (it.label === "本周完成") cell.title = "本周共完成 " + ws.done + " 项；本周到期 " + ws.total + " 项（已完成 " + ws.dueDone + "），额外完成 " + ws.extraDone + " 项";
     }
     const rings = top.createDiv({ cls: "wb-rings" });
     const r1 = rings.createDiv({ cls: "wb-ringbox" });
     r1.createDiv({ text: "今日", cls: "wb-ringbox-l" });
+    r1.title = "今日完成 " + ts.done + " 项 /（今日待办 " + ts.open + " + 今日完成 " + ts.done + "）";
     const r1svg = r1.createEl("div", { cls: "wb-ringwrap" }); r1svg.innerHTML = ringSVG(ts.rate);
     const r2 = rings.createDiv({ cls: "wb-ringbox" });
-    r2.createDiv({ text: "本周", cls: "wb-ringbox-l" });
-    const r2svg = r2.createEl("div", { cls: "wb-ringwrap" }); r2svg.innerHTML = ringSVG(ws.rate);
+    r2.createDiv({ text: "本周到期", cls: "wb-ringbox-l" });
+    r2.title = ws.total
+      ? "本周到期任务完成 " + ws.dueDone + "/" + ws.total + (ws.extraDone ? " · 额外完成 " + ws.extraDone + " 项" : "")
+      : "本周没有设截止日期的任务；本周完成 " + ws.done + " 项";
+    const r2svg = r2.createEl("div", { cls: "wb-ringwrap" }); r2svg.innerHTML = ringSVG(ws.total ? ws.rate : 0, 54, ws.total ? ws.rate + "%" : "—");
     const bar = card.createDiv({ cls: "wb-overdue" });
     if (overdue.length) {
       bar.createSpan({ text: "⚠ " + overdue.length + " 项超期", cls: "wb-overdue-h" });
@@ -3520,7 +3940,9 @@ class WorkbenchView extends ItemView {
     if (t.due) descTip.push("截止 " + t.due);
     if (t.scheduled) descTip.push("计划开始 " + t.scheduled);
     if (t.file) descTip.push("来源 " + t.file);
-    row.createSpan({ text: t.desc, cls: "wb-desc" + (t.done ? " done" : ""), attr: { title: descTip.join("\n") } });
+    const desc = row.createSpan({ text: t.desc, cls: "wb-desc" + (t.done ? " done" : ""), attr: { title: descTip.join("\n") } });
+    desc.style.cursor = "pointer";
+    desc.addEventListener("click", (e) => { e.stopPropagation(); this.openNote(t.file); });
     for (const tag of t.tags) row.createSpan({ text: tag, cls: "wb-chip" });
     const due = row.createSpan({ cls: "wb-due" + (t.due ? "" : t.scheduled ? " sch" : " add") });
     due.textContent = t.due ? t.due.slice(5) : (t.scheduled ? "⏳ " + t.scheduled.slice(5) : "+ 设日期");
@@ -3552,8 +3974,16 @@ class WorkbenchView extends ItemView {
     // 手动板（如私人日程看板）：按文件 ## 栏物理位置
     const secs = lib.kanbanBoard(this.state, def.file);
     if (!secs.length) return;
-    sc.createDiv({ cls: "wb-ktitle", text: def.title + "（手动板，拖拽可换栏）" });
-    this.boardGrid(sc, secs.map((x) => ({ heading: x.heading, tasks: x.tasks, file: def.file, auto: false })), "manual");
+    const view = lib.manualBoardView(secs, { showAll: !!this._manualShowAll, cutoff: lib.monthsBefore(lib.todayStr(), 3) });
+    const head = sc.createDiv({ cls: "wb-ktitle" });
+    head.createSpan({ text: def.title + (this._manualShowAll ? "（手动板，显示全部）" : "（手动板，仅显示近 3 个月完成）") });
+    if (view.totalDone > 0) {
+      if (view.hidden > 0) head.createSpan({ cls: "wb-manual-hidden", text: "已隐藏 " + view.hidden + " 项（文件未删除）" });
+      const toggle = head.createSpan({ cls: "wb-manual-toggle", text: this._manualShowAll ? "只看近 3 个月" : "显示全部完成" });
+      toggle.title = this._manualShowAll ? "隐藏 3 个月前完成项和归档栏（不会删除文件内容）" : "显示全部完成项和 Archive 归档栏（不会删除文件内容）";
+      toggle.addEventListener("click", () => { this._manualShowAll = !this._manualShowAll; this.render(); });
+    }
+    this.boardGrid(sc, view.sections.map((x) => ({ heading: x.heading, tasks: x.tasks, file: def.file, auto: false })), "manual");
   }
   boardGrid(parent, cols, kind) {
     const grid = parent.createDiv({ cls: "wb-kcols" });
@@ -3609,7 +4039,9 @@ class WorkbenchView extends ItemView {
         return r;
       });
     });
-    l1.createSpan({ text: t.desc, cls: "wb-cdesc" + (t.done ? " done" : "") });
+    const desc = l1.createSpan({ text: t.desc, cls: "wb-cdesc" + (t.done ? " done" : "") });
+    desc.style.cursor = "pointer";
+    desc.addEventListener("click", (e) => { e.stopPropagation(); this.openNote(t.file); });
     const meta = c.createSpan({ cls: "wb-cmeta" });
     for (const tag of t.tags.slice(0, 4)) meta.createSpan({ text: tag, cls: "wb-chip tiny" });
     if (t.due) { const de = meta.createSpan({ text: t.due, cls: "wb-cdue" }); de.addEventListener("click", (e) => { e.stopPropagation(); this.pickDate(de, t); }); }
@@ -3758,7 +4190,17 @@ class WorkbenchView extends ItemView {
     const COLORS = PAL.star;
     const now = Date.now();
     const THIRTY = 1000 * 60 * 60 * 24 * 30;
-    const hash = (str, salt) => { let h = 5381; const s = str + salt; for (let i = 0; i < s.length; i++) h = ((h << 5) + h) + s.charCodeAt(i); return (h >>> 0) / 0xFFFFFFFF; };
+    // FNV-1a + murmur3 终混：djb2 对「只差一个字符」的字符串几乎不雪崩，
+    // 连续日期的 u 会呈线性斜坡，导致日记在图上排成等距直线。必须用真雪崩哈希。
+    const hash = (str, salt) => {
+      let h = 2166136261 ^ salt.length;
+      const s = str + "\u0000" + salt;
+      for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+      h ^= h >>> 16; h = Math.imul(h, 2246822507);
+      h ^= h >>> 13; h = Math.imul(h, 3266489909);
+      h ^= h >>> 16;
+      return (h >>> 0) / 4294967296;
+    };
     const aHex = (a) => Math.round(Math.max(0, Math.min(1, a)) * 255).toString(16).padStart(2, "0");
     // 预渲染星点精灵（辉光 + 衍射星芒），避免每帧 createRadialGradient
     function makeSprite(color, spikes, style) {
@@ -3807,36 +4249,22 @@ class WorkbenchView extends ItemView {
     const spriteStyle = theme === "b" ? "solid" : theme === "c" ? "solidCore" : "glow";
     const sprites = COLORS.map((c) => makeSprite(c, false, spriteStyle));
     const spikeSprites = theme === "b" ? sprites : COLORS.map((c) => makeSprite(c, true, spriteStyle));
-    // 按 .md 实际目录层级分团（不用白名单），团中心斐波那契球面分布
+    // 目录 → 配色（同目录同色，保留原有视觉线索）；位置见下方「核-晕盘」布局
     const dirSet = new Map();
     for (const n of allNotesRaw) {
-      const parts = n.path.split("/");
-      const dir = parts.length > 1 ? parts.slice(0, -1).join("/") : "（根目录）";
+      const dir = n.folder || "（根目录）";
       if (!dirSet.has(dir)) dirSet.set(dir, []);
       dirSet.get(dir).push(n);
     }
-    const dirs = Array.from(dirSet.entries()).filter(([, ns]) => ns.length > 0);
-    const nc = dirs.length;
-    const clusters = dirs.map(([dir, notes], ci) => {
-      const coli = ci % COLORS.length;
-      const color = COLORS[coli];
-      const stars = notes.map((n) => {
-        const ang = hash(n.path, "a") * Math.PI * 2;
-        const rr = Math.sqrt(hash(n.path, "r")) * (35 + hash(n.path, "r2") * 50);
-        const dz = (hash(n.path, "z") - 0.5) * 100;
-        const recency = Math.max(0, Math.min(1, 1 - (now - n.mtime) / THIRTY));
-        return { x: 0, y: 0, z: 0, recency, color, coli, note: n, phase: hash(n.path, "p") * Math.PI * 2, _ox: Math.cos(ang) * rr, _oy: Math.sin(ang) * rr, _oz: dz };
-      });
-      const phi = Math.acos(1 - 2 * (ci + 0.5) / nc);
-      const theta = Math.PI * (1 + Math.sqrt(5)) * (ci + 0.5);
-      const R = 200;
-      const cx = R * Math.sin(phi) * Math.cos(theta);
-      const cy = R * Math.sin(phi) * Math.sin(theta);
-      const cz = R * Math.cos(phi);
-      for (const s of stars) { s.x = cx + s._ox; s.y = cy + s._oy; s.z = cz + s._oz; }
-      return { folder: dir, color, coli, cx, cy, cz, stars, links: [] };
+    const dirIdx = new Map(Array.from(dirSet.keys()).map((d, i) => [d, i]));
+    const allStars = allNotesRaw.map((n) => {
+      const ci = (dirIdx.get(n.folder || "（根目录）") || 0) % COLORS.length;
+      return {
+        x: 0, y: 0, z: 0, t: null,
+        recency: Math.max(0, Math.min(1, 1 - (now - n.mtime) / THIRTY)),
+        color: COLORS[ci], coli: ci, note: n, phase: hash(n.path, "p") * Math.PI * 2,
+      };
     });
-    const allStars = clusters.flatMap((c) => c.stars);
     // 关联连线：用 Obsidian metadataCache.resolvedLinks（关系图谱同源数据），
     // 比手写正则强——涵盖 [[link]]/![[embed]]/frontmatter wikilink，且已按文件名解析。
     const starByNote = new Map();
@@ -3863,101 +4291,55 @@ class WorkbenchView extends ItemView {
         }
       }
     } catch (e) { /* metadataCache 不可用时静默降级为无线 */ }
-    // 连通分量：把互为链接的笔记聚成一个「社区」（连通分量 = 关系图谱里的一个团块）
-    const parent = new Map();
-    const find = (x) => { let r = x; while (parent.get(r) !== r) r = parent.get(r); while (parent.get(x) !== r) { const nx = parent.get(x); parent.set(x, r); x = nx; } return r; };
-    for (const s of allStars) parent.set(s, s);
-    for (const e of edges) { const a = find(e.from), b = find(e.to); if (a !== b) parent.set(a, b); }
-    const communities = new Map();
-    for (const s of allStars) { const r = find(s); if (!communities.has(r)) communities.set(r, []); communities.get(r).push(s); }
-    // 社区中心点：斐波那契球面分布，大社区（关联多）占更外圈、更显眼
-    const comArr = Array.from(communities.entries()); // [root, list]
-    comArr.sort((a, b) => b[1].length - a[1].length); // 大社区排前
-    const nCom = comArr.length;
-    // 主社区 = 最大连通分量（球面第一位）。小社区（2~8 篇互链）收编为它的“伴星团”：
-    // 沿主星系外围均匀环绕一圈——散在球面外圈的老笔记社区星点又小又暗，
-    // 只剩几条放射状短边可见，远看就是几段看不懂的“破折号”
-    const mainRoot = comArr[0] && comArr[0][1].length >= 2 ? comArr[0][0] : null;
-    const orbitIdx = new Map(); // 收编社区 → 环绕序号（角度均匀分布，避免都挤在同一处）
-    if (mainRoot) comArr.forEach(([root, list]) => { if (root !== mainRoot && list.length >= 2 && list.length <= 8) orbitIdx.set(root, orbitIdx.size); });
-    comArr.forEach(([root, list], ci) => {
-      const phi = Math.acos(1 - 2 * (ci + 0.5) / nCom);
-      const theta = Math.PI * (1 + Math.sqrt(5)) * (ci + 0.5);
-      const R = 150 + Math.min(120, ci * 22);
-      root.cx = R * Math.sin(phi) * Math.cos(theta);
-      root.cy = R * Math.sin(phi) * Math.sin(theta);
-      root.cz = R * Math.cos(phi);
-      const oi = orbitIdx.get(root);
-      if (ci === 0 || !mainRoot || oi === undefined) return;
-      const rep = list[0].note.path; // 以社区代表星为种子，位置稳定可复现
-      const ang = (oi / orbitIdx.size) * Math.PI * 2 + (hash(rep, "gj") - 0.5) * 0.5;
-      const rr = 175 + hash(rep, "gr") * 55;
-      const dz = (hash(rep, "gz") - 0.5) * 150;
-      root.cx = mainRoot.cx + Math.cos(ang) * rr;
-      root.cy = mainRoot.cy + Math.sin(ang) * rr;
-      root.cz = mainRoot.cz + dz;
-    });
-    // 每颗星绑定自己的社区中心；初始位置 = 社区中心 + 组内散布偏移
+    // ---- 核-晕盘：位置只由哈希决定 ----
+    // 教训：把「时间」映射到半径或角度，一维时间就必然被画成一条曲线——
+    // 中心空、外圈连成链、日记排成等距短行，怎么调参都不像星系。
+    // 所以半径走指数衰减（核密 → 晕疏），角度均匀铺开；时间只体现在亮度/大小上。
+    // ---- 三维球体：球面均匀取方向，半径指数衰减（中心密、外缘疏）----
+    // 之前把 z 压扁（±12）导致星体是一张纸；改成球后从任何角度看都是圆的，
+    // 厚度由 |z| 与半径同量级保证，旋转时靠透视/大小/雾化读出纵深。
+    const R_OUT = 300, R_CORE = 10, STEEP = 1.85;
     for (const s of allStars) {
-      const c0 = find(s); // root 上存着社区中心 cx/cy/cz
-      s.x = c0.cx + s._ox; s.y = c0.cy + s._oy; s.z = c0.cz + s._oz;
+      const pth = s.note.path;
+      const rad = Math.max(5, R_CORE + (R_OUT - R_CORE) * Math.pow(hash(pth, "ru"), STEEP));
+      const cosT = 1 - 2 * hash(pth, "ct");                 // cosθ 均匀 ⇒ 球面均匀
+      const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
+      const phi = hash(pth, "ph") * Math.PI * 2;
+      s.rad = rad;                                          // 到球心的半径，供边缘压暗用
+      s.x = rad * sinT * Math.cos(phi);
+      s.y = rad * sinT * Math.sin(phi);
+      s.z = rad * cosT;
     }
-    // 力导向微调：边缘拉力 + 社区内排斥力 + 弹簧拉向中心（60 步，无动画，仅算一次布局）
-    const ITERS = 60;
-    for (let it = 0; it < ITERS; it++) {
-      const F = new Map();
-      for (const s of allStars) if (!F.has(s)) F.set(s, [0, 0, 0]);
-      const step = 0.18 * (1 - it / ITERS);
-      // 边缘拉力：连接的星互拉，形成可见的线/臂
-      for (const e of edges) {
-        const fx = e.to.x - e.from.x, fy = e.to.y - e.from.y, fz = e.to.z - e.from.z;
-        const dist = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
-        const pull = Math.min(0.55, dist / 95) * step;
-        const ax = fx / dist * pull, ay = fy / dist * pull, az = fz / dist * pull;
-        const fa = F.get(e.from), fb = F.get(e.to);
-        fa[0] += ax; fa[1] += ay; fa[2] += az;
-        fb[0] -= ax; fb[1] -= ay; fb[2] -= az;
-      }
-      // 近距离排斥力：全对全（不分社区）——同社区的星互斥成松散云团，
-      // 收编来的伴星团也与主星云互斥、贴在外围而不穿插重叠（远距斥力≈0，球面大布局不变）
-      for (let i = 0; i < allStars.length; i++) {
-        for (let j = i + 1; j < allStars.length; j++) {
-          const a = allStars[i], b = allStars[j];
-          const fx = a.x - b.x, fy = a.y - b.y, fz = a.z - b.z;
-          const dist = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
-          const repel = Math.min(0.8, 45 / dist) * step;
-          const fa = F.get(a), fb = F.get(b);
-          fa[0] += fx / dist * repel; fa[1] += fy / dist * repel; fa[2] += fz / dist * repel;
-          fb[0] -= fx / dist * repel; fb[1] -= fy / dist * repel; fb[2] -= fz / dist * repel;
-        }
-      }
-      // 弹簧回复力：拉向社区中心（乘步长与其他力量纲一致），保持团块又不挤死
-      for (const s of allStars) {
-        const c0 = find(s);
-        const fx = c0.cx - s.x, fy = c0.cy - s.y, fz = c0.cz - s.z;
-        const f = F.get(s);
-        f[0] += fx * 0.015 * step; f[1] += fy * 0.015 * step; f[2] += fz * 0.015 * step;
-      }
-      // 应用位移（cap 放大到 1.5，让力导向真正起作用）
-      for (const s of allStars) {
-        const f = F.get(s);
-        const m = Math.sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-        if (m > 0.001) { const cap = Math.min(1.5, m); s.x += f[0] / m * cap; s.y += f[1] / m * cap; s.z += f[2] / m * cap; }
-      }
-    }
-    // 环境背景星场（远处装饰星，不交互，仅营造深空感）
+    // 居中：整体质心归零，否则星系会偏向画布一侧
+    const gx0 = allStars.reduce((a, s) => a + s.x, 0) / allStars.length;
+    const gy0 = allStars.reduce((a, s) => a + s.y, 0) / allStars.length;
+    const gz0 = allStars.reduce((a, s) => a + s.z, 0) / allStars.length;
+    for (const s of allStars) { s.x -= gx0; s.y -= gy0; s.z -= gz0; }
+    // 星体投影半径（编制一次即可，布局是静态的）：供中心柔光按星体实际大小铺开
+    const _rads = allStars.map((s) => s.rad || 0).sort((a, b) => a - b);
+    const GAL_R = _rads.length ? _rads[Math.floor(_rads.length * 0.9)] : R_OUT;
+    // 环境星场 = 星体的「体」：同半径分布的球状星云（装饰星，不交互）。
+    // 149 篇笔记撑不出体积，这些 1px 小星点负责把球填实，笔记是嵌在其中的亮星。
     const ambient = [];
-    const ambCount = theme === "a" ? 400 : 160;
+    const ambCount = theme === "a" ? 2600 : 900;
+    const R_AMB = 300;
     for (let i = 0; i < ambCount; i++) {
-      const phi = Math.acos(1 - 2 * hash("amb" + i, "phi"));
-      const theta = hash("amb" + i, "th") * Math.PI * 2;
-      const R = 400 + hash("amb" + i, "r") * 300;
+      const k = "amb" + i;
+      const r = R_AMB * Math.pow(hash(k, "r"), 1.75);
+      const cosT = 1 - 2 * hash(k, "z");
+      const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
+      const phi = hash(k, "ph") * Math.PI * 2;
       ambient.push({
-        x: R * Math.sin(phi) * Math.cos(theta), y: R * Math.sin(phi) * Math.sin(theta), z: R * Math.cos(phi),
-        size: 0.4 + hash("amb" + i, "s") * 1.1, bright: 0.12 + hash("amb" + i, "b") * 0.5, phase: hash("amb" + i, "p") * Math.PI * 2
+        x: r * sinT * Math.cos(phi),
+        y: r * sinT * Math.sin(phi),
+        z: r * cosT,
+        size: 0.32 + 0.8 * hash(k, "s"),
+        bright: (0.10 + 0.46 * hash(k, "b")) * (1 - 0.55 * (r / R_AMB)),
+        phase: hash(k, "p") * Math.PI * 2
       });
     }
     let canvasW = 0, canvasH = 0;
+    let onResize = null; // 画布尺寸变化后重新居中（首次 resize 时还没定义，跳过）
     const ctx = canvas.getContext("2d");
     function resize() {
       const rect = wrap.getBoundingClientRect();
@@ -3967,10 +4349,14 @@ class WorkbenchView extends ItemView {
       canvas.style.height = canvasH + "px";
       canvas.width = Math.round(canvasW * dpr);
       canvas.height = Math.round(canvasH * dpr);
+      if (onResize) onResize();
     }
     resize();
     // 旋转/缩放状态
-    let yaw = 0.4, pitch = -0.2, vyaw = 0, vpitch = 0, zoom = 1.0, t = 0;
+    // 初视角俯视星系盘（pitch ≈ -49°）：否则盘面几乎侧看，会缩成一条线
+    const savedPose = this._starPose;
+    let yaw = savedPose ? savedPose.yaw : 0.4, pitch = savedPose ? savedPose.pitch : -0.85;
+    let vyaw = 0, vpitch = 0, zoom = savedPose ? savedPose.zoom : 1.05, t = 0;
     let dragging = false, dragMoved = false, lastX = 0, lastY = 0;
     let hover = null, idle = 0;
     let hoverEdge = null; // 悬停的连线（无悬停星时生效，tooltip 显示两端笔记名）
@@ -3982,7 +4368,12 @@ class WorkbenchView extends ItemView {
       adjCount.set(lk.to, (adjCount.get(lk.to) || 0) + 1);
     }
     function setSelected(s) { selected = s; neighborSet = new Set(); if (!s) return; for (const lk of edges) { if (lk.from === s) neighborSet.add(lk.to); if (lk.to === s) neighborSet.add(lk.from); } }
+    if (this._starSelectedPath) {
+      const prevStar = allStars.find((s) => s.note.path === this._starSelectedPath);
+      if (prevStar) setSelected(prevStar);
+    }
     const FOV = 520;
+    let panX = 0, panY = 0; // 屏幕平移（投影后质心居中用；透视会放大近处，3D 质心归零不够）
     function project(x, y, z) {
       const cy_ = Math.cos(yaw), sy_ = Math.sin(yaw);
       const x1 = x * cy_ - z * sy_;
@@ -3993,8 +4384,34 @@ class WorkbenchView extends ItemView {
       const denom = FOV + z2;
       if (denom <= 2) return null;
       const persp = FOV / denom;
-      return { sx: canvasW * 0.5 + x1 * persp * zoom, sy: canvasH * 0.5 + y2 * persp * zoom, depth: z2, scale: persp * zoom };
+      return { sx: canvasW * 0.5 + x1 * persp * zoom + panX, sy: canvasH * 0.5 + y2 * persp * zoom + panY, depth: z2, scale: persp * zoom };
     }
+    // 投影后质心居中（透视会放大近处，仅靠 3D 质心归零不够）
+    const recenter = () => {
+      panX = 0; panY = 0;
+      let sx = 0, sy = 0, n = 0;
+      for (const s of allStars) { const p = project(s.x, s.y, s.z); if (!p) continue; sx += p.sx; sy += p.sy; n++; }
+      if (n) { panX = canvasW * 0.5 - sx / n; panY = canvasH * 0.5 - sy / n; }
+    };
+    if (savedPose) {
+      recenter();
+    } else {
+      // 初始取景自适应：按投影范围定缩放（滚轮仍可自由缩放）
+      (function fitZoom() {
+        const saved = zoom; zoom = 1;
+        let mx = 1, my = 1;
+        for (const s of allStars) {
+          const p = project(s.x, s.y, s.z);
+          if (!p) continue;
+          mx = Math.max(mx, Math.abs(p.sx - canvasW * 0.5));
+          my = Math.max(my, Math.abs(p.sy - canvasH * 0.5));
+        }
+        const fit = Math.min((canvasW * 0.46) / mx, (canvasH * 0.46) / my);
+        zoom = Math.max(0.45, Math.min(2.2, fit || saved));
+        recenter();
+      })();
+    }
+    onResize = recenter;
     function roundRect(c, x, y, w, h, r) {
       if (c.roundRect) { c.beginPath(); c.roundRect(x, y, w, h, r); return; }
       c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r);
@@ -4011,9 +4428,11 @@ class WorkbenchView extends ItemView {
       bg.addColorStop(1, PAL.bgOut);
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, canvasW, canvasH);
-      // 星系中心柔光（只在中心，不蔓延到角落）
-      const cg = ctx.createRadialGradient(cxh, cyh, 0, cxh, cyh, Math.min(canvasW, canvasH) * 0.4);
-      cg.addColorStop(0, PAL.glowColor);
+      // 星体柔光：球体，各向同性，不做任何方向压缩
+      const rg = Math.max(48, GAL_R * zoom * 0.75);
+      const cg = ctx.createRadialGradient(cxh, cyh, 0, cxh, cyh, rg);
+      cg.addColorStop(0, PAL.glowColor.replace(/[\d.]+\)$/, "0.26)"));
+      cg.addColorStop(0.42, PAL.glowColor);
       cg.addColorStop(1, "rgba(0,0,0,0)");
       ctx.fillStyle = cg;
       ctx.fillRect(0, 0, canvasW, canvasH);
@@ -4039,7 +4458,14 @@ class WorkbenchView extends ItemView {
         if (!pa || !pb) { lk._ok = false; continue; }
         lk._ok = true;
         lk._sx = pa.sx; lk._sy = pa.sy; lk._ex = pb.sx; lk._ey = pb.sy;
-        let a = Math.max(0.05, 0.4 - (pa.depth + pb.depth) / 1500);
+        // 平时淡显（只留隐约的星座轮廓），选中/悬停时才亮起来
+        let a = Math.max(0.03, 0.16 - (pa.depth + pb.depth) / 2400);
+        // 长线淡出：星体内部的短线留作纹理，横穿整盘的线不画（否则全是「蜘蛛网」）
+        const lkLen = Math.hypot(pa.sx - pb.sx, pa.sy - pb.sy);
+        const lenFade = Math.max(0, 1 - lkLen / (Math.min(canvasW, canvasH) * 0.32));
+        a *= lenFade;
+        // 淡到看不见的线也不参与命中测试，免得悬停在「不存在的线」上弹出提示
+        lk._ok = lenFade > 0.02 || (selected && (lk.from === selected || lk.to === selected)) || lk === hoverEdge;
         let glow = false;
         if (selected) {
           if (lk.from === selected || lk.to === selected) { a = Math.max(a, 0.55); glow = true; }
@@ -4060,9 +4486,11 @@ class WorkbenchView extends ItemView {
         const fog = Math.max(0.12, Math.min(1, 1 - p.depth / 480));
         const twk = 0.82 + 0.18 * Math.sin(t * 2 + s.phase);
         const dimmed = selected && s !== selected && !neighborSet.has(s);
-        const opFloor = theme === "a" ? 0.35 : 0.5;
-        const opacity = (dimmed ? 0.13 : 1) * fog * (opFloor + (1 - opFloor) * s.recency) * twk;
-        const baseR = Math.max(1.9, (2.5 + s.recency * 6.5) * p.scale);
+        const opFloor = theme === "a" ? 0.5 : 0.62;
+        // 边缘压暗：盘外的零散场星不再亮成刺眼的白点
+        const edge = Math.max(0.3, 1 - Math.pow((s.rad || 0) / R_OUT, 1.6));
+        const opacity = (dimmed ? 0.13 : 1) * fog * (opFloor + (1 - opFloor) * s.recency) * twk * edge;
+        const baseR = Math.max(2.4, (3.2 + s.recency * 6.0) * p.scale);
         const useSpike = p.scale > 0.55 && s.recency > 0.2;
         ctx.globalAlpha = opacity;
         if (theme === "a") {
@@ -4074,7 +4502,7 @@ class WorkbenchView extends ItemView {
           ctx.arc(p.sx, p.sy, Math.max(1.3, (1.05 + s.recency * 2.0) * p.scale), 0, Math.PI * 2);
           ctx.fill();
         }
-        if (theme === "a" && p.scale > 0.5) {
+        if (theme === "a" && p.scale > 0.5 && baseR > 4.4) {
           ctx.globalAlpha = Math.min(1, opacity * 1.2);
           ctx.fillStyle = "#ffffff";
           ctx.beginPath(); ctx.arc(p.sx, p.sy, Math.max(0.5, baseR * 0.16), 0, Math.PI * 2); ctx.fill();
@@ -4164,7 +4592,7 @@ class WorkbenchView extends ItemView {
       ctx.font = "11px ui-sans-serif, system-ui, sans-serif";
       ctx.textAlign = "left";
       ctx.fillStyle = theme === "a" ? "rgba(255,255,255,.22)" : "rgba(60,60,80,.35)";
-      ctx.fillText("拖拽旋转 · 滚轮缩放 · 点击星辰打开笔记 · 连线 = 笔记间链接（悬停看两端）", 12, canvasH - 12);
+      ctx.fillText("拖拽旋转 · 滚轮缩放 · 点击打开 · 越亮越大 = 越近改动 · 悬停/点击显示关联（连线 = 笔记间链接）", 12, canvasH - 12);
       ctx.restore();
     }
     function hitTest(cx, cy) {
@@ -4252,6 +4680,8 @@ class WorkbenchView extends ItemView {
     document.addEventListener("visibilitychange", onVis);
     this._starCleanup = () => {
       running = false;
+      this._starPose = { yaw, pitch, zoom };
+      this._starSelectedPath = selected ? selected.note.path : null;
       if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       canvas.removeEventListener("mousedown", onDown);
@@ -4352,6 +4782,16 @@ class WorkbenchView extends ItemView {
     this._picker = p;
     const input = p.createEl("input", { type: "date", cls: "wb-pinput" });
     input.value = t.due || lib.todayStr();
+    const quick = (label, date) => {
+      const b = p.createSpan({ text: label, cls: "wb-pbtn" });
+      b.title = "顺延到 " + date;
+      b.addEventListener("click", () => {
+        this.apply(t.file, (text) => lib.setDue(text, t.ref, date));
+        this.closePicker();
+      });
+    };
+    quick("今天", lib.todayStr());
+    quick("明天", lib.addDays(lib.todayStr(), 1));
     const ok = p.createSpan({ text: "确定", cls: "wb-pbtn" });
     ok.addEventListener("click", () => {
       const v = input.value;
@@ -4589,12 +5029,12 @@ class WorkbenchSettingTab extends PluginSettingTab {
     renderCdRows();
     // ===== 项目阶段配置 =====
     new Setting(c).setName("项目阶段").setHeading();
-    c.createEl("p", { text: "新建项目看板使用的阶段（4–6 个）。任务打 #阶段名 标签即落入对应列；「已完成」列收集已勾选任务。已建项目沿用其自身阶段，不受此处影响。", cls: "setting-item-desc" });
+    c.createEl("p", { text: "新建项目看板使用的阶段（3–6 个）。任务打 #阶段名 标签即落入对应列；「已完成」列收集已勾选任务。已建项目沿用其自身阶段，不受此处影响。", cls: "setting-item-desc" });
     const projStages = this.plugin.getProjStages();
-    new Setting(c).setName("阶段数量").setDesc("看板列的数量（4–6 个）").addDropdown((d) => {
+    new Setting(c).setName("阶段数量").setDesc("看板列的数量（3–6 个）").addDropdown((d) => {
       const cur = projStages.filter((s) => s.enabled).length;
       const opts = {};
-      for (let n = 4; n <= 6; n++) opts[String(n)] = n + " 个阶段";
+      for (let n = 3; n <= 6; n++) opts[String(n)] = n + " 个阶段";
       d.addOptions(opts).setValue(String(cur)).onChange(async (v) => {
         const n = parseInt(v, 10);
         const arr = this.plugin.getProjStages();
@@ -4673,3 +5113,5 @@ class WorkbenchSettingTab extends PluginSettingTab {
   }
 }
 module.exports = WorkbenchPlugin;
+
+/* nosourcemap */

@@ -170,8 +170,8 @@ export function collectState(files) {
 }
 // ---------- 查询 ----------
 function byDue(a, b) {
-  const ad = a.due || "9999-12-31";
-  const bd = b.due || "9999-12-31";
+  const ad = a.due || a.scheduled || "9999-12-31";
+  const bd = b.due || b.scheduled || "9999-12-31";
   return ad === bd ? 0 : ad < bd ? -1 : 1;
 }
 export function queryToday(state, today = todayStr()) {
@@ -179,7 +179,12 @@ export function queryToday(state, today = todayStr()) {
 }
 export function queryNext7(state, today = todayStr()) {
   const end = addDays(today, 7);
-  return state.tasks.filter((t) => !t.done && t.due && t.due > today && t.due <= end).sort(byDue);
+  return state.tasks.filter((t) => {
+    if (t.done) return false;
+    if ((t.due && t.due <= today) || (t.scheduled && t.scheduled <= today)) return false;
+    const date = t.due || t.scheduled;
+    return date && date > today && date <= end;
+  }).sort(byDue);
 }
 export function queryUnscheduled(state) {
   return state.tasks.filter((t) => !t.done && !t.due && !t.scheduled);
@@ -332,6 +337,40 @@ export function kanbanBoard(state, path) {
   });
   return sections;
 }
+export function monthsBefore(yyyyMmDd, months) {
+  const [y, m, d] = String(yyyyMmDd).split("-").map(Number);
+  const target = new Date(y, m - 1 - months, 1);
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  return dateStr(new Date(target.getFullYear(), target.getMonth(), Math.min(d, lastDay)));
+}
+function isArchiveHeading(h) {
+  return /^(archive|archived|归档|已归档)$/i.test(String(h || "").trim());
+}
+function isDoneHeading(h) {
+  return /^(已完成|完成|done|completed)$/i.test(String(h || "").trim());
+}
+// 手动看板展示视图：默认隐藏 Archive 栏，并只保留近 3 个月完成的普通任务；原文件不删除。
+export function manualBoardView(sections, opts) {
+  const list = Array.isArray(sections) ? sections : [];
+  const showAll = !!(opts && opts.showAll);
+  const cutoff = (opts && opts.cutoff) ? String(opts.cutoff) : "";
+  const countDone = (arr) => arr.reduce((n, sec) => n + ((sec.tasks || []).filter((t) => t.done).length), 0);
+  const totalDone = countDone(list);
+  if (showAll) return { sections: list, totalDone, visibleDone: totalDone, hidden: 0, cutoff };
+  const out = [];
+  let visibleDone = 0;
+  for (const sec of list) {
+    const heading = String(sec.heading || "");
+    if (isArchiveHeading(heading)) continue;
+    let tasks = (sec.tasks || []).slice();
+    if (isDoneHeading(heading)) {
+      tasks = tasks.filter((t) => !t.done || !cutoff || !t.doneDate || t.doneDate >= cutoff);
+    }
+    visibleDone += tasks.filter((t) => t.done).length;
+    out.push({ heading: sec.heading, tasks });
+  }
+  return { sections: out, totalDone, visibleDone, hidden: Math.max(0, totalDone - visibleDone), cutoff };
+}
 // 卡片墙：文件夹白名单（前缀匹配，含该目录下所有子目录）
 export const CARD_FOLDERS = [
   "0-收件箱", "项目文档",
@@ -431,6 +470,41 @@ export function setDue(text, ref, date) {
   lines[i] = line;
   return { ok: true, text: rejoin(text, lines), changed: line !== ref };
 }
+export function setScheduled(text, ref, date) {
+  const lines = text.split(/\r?\n/);
+  const i = findIdx(text, ref);
+  if (i < 0) return { ok: false, error: "stale" };
+  let line = lines[i];
+  if (date) {
+    line = /⏳\s*\d{4}-\d{2}-\d{2}/.test(line)
+      ? line.replace(/⏳\s*\d{4}-\d{2}-\d{2}/, "⏳ " + date)
+      : line.trimEnd() + " ⏳ " + date;
+  } else {
+    line = line.replace(/\s*⏳\s*\d{4}-\d{2}-\d{2}/, "").trimEnd();
+  }
+  lines[i] = line;
+  return { ok: true, text: rejoin(text, lines), changed: line !== ref };
+}
+export function setTaskText(text, ref, desc, tags, due, scheduled) {
+  const lines = text.split(/\r?\n/);
+  const i = findIdx(text, ref);
+  if (i < 0) return { ok: false, error: "stale" };
+  const m3 = lines[i].match(/^(\s*[-*]\s+\[[ xX]\]\s+)(.*)$/);
+  if (!m3) return { ok: false, error: "not-task" };
+  const tagsArr = Array.isArray(tags) ? tags : [];
+  let rest = String(desc || "").trim();
+  if (tagsArr.length) rest += " " + tagsArr.map((x) => "#" + x).join(" ");
+  const doneMark = (lines[i].match(/✅\s*\d{4}-\d{2}-\d{2}/) || [])[0];
+  if (doneMark) rest += " " + doneMark;
+  if (due) rest += " 📅 " + due;
+  if (scheduled) rest += " ⏳ " + scheduled;
+  rest = rest.replace(/\s+/g, " ").trim();
+  if (!rest) return { ok: true, text, changed: false };
+  const newLine = m3[1] + rest;
+  const changed = newLine !== lines[i];
+  lines[i] = newLine;
+  return { ok: true, text: rejoin(text, lines), changed };
+}
 export function moveCard(text, ref, toHeading) {
   const lines = text.split(/\r?\n/);
   const i = findIdx(text, ref);
@@ -474,7 +548,7 @@ export function queryOverdue(state, today = todayStr()) {
   return state.tasks.filter((t) => !t.done && t.due && t.due < today);
 }
 export function todayStats(state, today = todayStr()) {
-  const open = state.tasks.filter((t) => !t.done && t.due && t.due <= today).length;
+  const open = queryToday(state, today).length;
   const done = state.tasks.filter((t) => t.done && t.doneDate === today).length;
   const overdue = state.tasks.filter((t) => !t.done && t.due && t.due < today).length;
   const rate = open + done > 0 ? Math.round((done / (open + done)) * 100) : 0;
@@ -483,10 +557,14 @@ export function todayStats(state, today = todayStr()) {
 export function weekStats(state, today = todayStr()) {
   const ws = weekStart(today);
   const we = addDays(ws, 6); // 周日
-  const done = state.tasks.filter((t) => t.done && t.doneDate && t.doneDate >= ws && t.doneDate <= we).length;
-  const total = state.tasks.filter((t) => t.due && t.due >= ws && t.due <= we).length;
-  const rate = total > 0 ? Math.round((done / total) * 100) : 0;
-  return { done, total, rate, ws, we };
+  const doneTasks = state.tasks.filter((t) => t.done && t.doneDate && t.doneDate >= ws && t.doneDate <= we);
+  const dueTasks = state.tasks.filter((t) => t.due && t.due >= ws && t.due <= we);
+  const dueDone = dueTasks.filter((t) => t.done).length;
+  const done = doneTasks.length;
+  const total = dueTasks.length;
+  const extraDone = doneTasks.filter((t) => !(t.due && t.due >= ws && t.due <= we)).length;
+  const rate = total > 0 ? Math.round((dueDone / total) * 100) : 0;
+  return { done, total, dueDone, extraDone, rate, ws, we };
 }
 // 最近 weeks 周（含本周）每天完成数（按 doneDate），从最早周一到本周周日
 export function heatmap(state, today = todayStr(), weeks = 12) {
@@ -525,6 +603,17 @@ export function stageOf(t) {
   if (tags.includes("待办")) return "todo";
   return "todo";
 }
+export function projectStageLabel(t, stages) {
+  const names = (Array.isArray(stages) ? stages : DEFAULT_PROJ_STAGES)
+    .map((s) => String(s && s.name || "").trim())
+    .filter((s) => s);
+  const doneName = names.find((s) => s === "已完成") || names[names.length - 1] || "已完成";
+  if (t && t.done) return doneName;
+  const tags = (t && Array.isArray(t.tags)) ? t.tags : [];
+  return names.find((s) => s !== doneName && tags.includes(s))
+    || names.find((s) => s !== doneName)
+    || "待办";
+}
 // 按状态过滤（all/todo/doing/done）
 export function filterByStage(tasks, stage) {
   if (stage === "all") return tasks.slice();
@@ -535,26 +624,37 @@ export function filterByStage(tasks, stage) {
 export function calendarRange(tasks, start, end) {
   const cells = [];
   for (let d = start; d <= end; d = addDays(d, 1)) {
-    cells.push({ date: d, tasks: tasks.filter((t) => t.due === d) });
+    cells.push({ date: d, tasks: tasks.filter((t) => t.scheduled === d || t.due === d) });
   }
   return cells;
 }
-// 甘特行：每个有 due 的任务，start = 区间最早 due，end = 该任务 due（截止日时间轴版）
-// 返回 { ref, desc, start, end, done, stage } 列表（按 start,end 排序）
+// 甘特行：有 ⏳ 计划开始时从计划日开始，否则按截止日显示单日节点。
 export function ganttRows(tasks) {
-  const dated = tasks.filter((t) => t.due);
-  if (!dated.length) return { rows: [], start: null, end: null };
-  const ds = dated.map((t) => t.due).sort();
-  const start = ds[0];
-  const end = ds[ds.length - 1];
-  const rows = dated.map((t) => ({
-    file: t.file,
-    desc: t.desc,
-    start: start,
-    end: t.due,
-    done: t.done,
-    stage: stageOf(t),
-  })).sort((a, b) => (a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+  const rows = [];
+  for (const t of tasks) {
+    if (!t.scheduled && !t.due) continue;
+    let start, end;
+    if (t.scheduled && t.due) {
+      start = t.scheduled <= t.due ? t.scheduled : t.due;
+      end = t.scheduled <= t.due ? t.due : t.scheduled;
+    } else {
+      start = end = t.scheduled || t.due;
+    }
+    rows.push({
+      file: t.file,
+      desc: t.desc,
+      start,
+      end,
+      due: t.due || null,
+      scheduled: t.scheduled || null,
+      done: t.done,
+      stage: stageOf(t),
+    });
+  }
+  if (!rows.length) return { rows: [], start: null, end: null };
+  rows.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+  const start = rows.reduce((min, r) => (r.start < min ? r.start : min), rows[0].start);
+  const end = rows.reduce((max, r) => (r.end > max ? r.end : max), rows[0].end);
   return { rows, start, end };
 }
 // ---------- 底部组件数据（v2-T7）----------
@@ -765,7 +865,7 @@ export function launchProjectPayload(clean, inspId, today, stages) {
 }
 // 解析标签字符串（逗号/空格分隔）
 export function parseInspoTags(str) {
-  return String(str || "").split(/[,，\s]+/).map((x) => x.trim()).filter((x) => x);
+  return String(str || "").split(/[,，\s]+/).map((x) => x.trim().replace(/^#+/, "")).filter((x) => x);
 }
 // ---------- 灵感 → vault Markdown（v2-T12：一条灵感一个 .md 文件）----------
 // 列 id ↔ 状态中文名（frontmatter 用中文，卡片/列表直接展示）
@@ -858,41 +958,97 @@ export function parseInspoFile(text, stageNames) {
   }
   return out;
 }
-// 更新已有灵感文件：只重写 frontmatter（标题/状态/标签/星标），正文原样保留；
-// 状态变化时在对应阶段小节追加一行记录。返回新全文。
-export function inspUpdateFile(text, it, today) {
+function fmSet(lines, key, value) {
+  const idx = lines.findIndex((l) => l.split(":")[0].trim() === key);
+  if (idx >= 0) lines[idx] = key + ": " + value;
+  else lines.push(key + ": " + value);
+}
+function fmSetAny(lines, keys, value) {
+  for (const key of keys) {
+    if (lines.some((l) => l.split(":")[0].trim() === key)) { fmSet(lines, key, value); return; }
+  }
+  fmSet(lines, keys[0], value);
+}
+function stageSectionBounds(lines, stageCn) {
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t === "## " + stageCn || t === "### " + stageCn) { start = i; break; }
+  }
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^#{2,3}\s/.test(lines[i])) { end = i; break; }
+  }
+  return { start, end };
+}
+function appendRecordLines(body, stageCn, prevVal, nextVal) {
+  const oldLines = new Set(String(prevVal || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  const missing = String(nextVal || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !oldLines.has(l));
+  if (!missing.length) return body;
+  const lines = body.split(/\r?\n/);
+  const bounds = stageSectionBounds(lines, stageCn);
+  if (!bounds) {
+    const trimmed = body.replace(/\s+$/, "");
+    return (trimmed ? trimmed + "\n\n" : "") + "## " + stageCn + "\n" + missing.join("\n") + "\n";
+  }
+  const content = lines.slice(bounds.start + 1, bounds.end);
+  const onlyPlaceholder = content.every((l) => !l.trim() || l.trim() === "（暂无）");
+  if (onlyPlaceholder) {
+    lines.splice(bounds.start + 1, bounds.end - bounds.start - 1, "", ...missing, "");
+  } else {
+    let insert = bounds.end;
+    while (insert > bounds.start + 1 && !lines[insert - 1].trim()) insert--;
+    lines.splice(insert, 0, ...missing);
+  }
+  return lines.join("\n");
+}
+// 更新已有灵感文件：只更新 frontmatter 与缺失的阶段记录，正文（含手工补充内容）原样保留。
+export function inspUpdateFile(text, it, today, stageNames) {
   if (!today) today = todayStr();
   it = normalizeInspo(it);
-  const old = parseInspoFile(text);
+  const old = parseInspoFile(text, stageNames);
   const colCn = INSPO_COL_CN[it.col] || "收集箱";
   const tags = Array.isArray(it.tags) && it.tags.length ? it.tags : (old.tags && old.tags.length ? old.tags : ["灵感"]);
-  const fm = [
-    "---",
-    "标题: " + (it.title || old.title || "（无标题）"),
-    "状态: " + colCn,
-    "标签: [" + tags.join(", ") + "]",
-    "创建日期: " + (it.created || old.created || today),
-    "星标: " + (it.starred ? "是" : "否"),
-    "---",
-    "",
-  ].join("\n");
-  const m = text.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  const fmLines = m ? m[1].split(/\r?\n/) : [];
+  fmSetAny(fmLines, ["灵感名称", "标题"], it.title || old.title || "（无标题）");
+  fmSet(fmLines, "状态", colCn);
+  fmSet(fmLines, "标签", "[" + tags.join(", ") + "]");
+  fmSet(fmLines, "创建日期", it.created || old.created || today);
+  fmSet(fmLines, "星标", it.starred ? "是" : "否");
+  if (it.id) fmSet(fmLines, "id", it.id);
+  if (!fmLines.some((l) => l.split(":")[0].trim() === "inspo")) fmSet(fmLines, "inspo", "1");
+  if (it.launched || fmLines.some((l) => l.split(":")[0].trim() === "已立项")) fmSet(fmLines, "已立项", it.launched || "");
+  const fm = ["---", ...fmLines, "---", ""].join("\n");
   let body = m ? text.slice(m[0].length) : text;
   if (old.col !== it.col) body = appendStageRecord(body, colCn, "- " + today + " 移入" + colCn);
+  const stgs = Array.isArray(stageNames) && stageNames.length ? stageNames : INSPO_STAGES;
+  const recs = it.records || {};
+  const oldRecs = old.records || {};
+  for (const st of stgs) {
+    if (recs[st] && recs[st] !== oldRecs[st]) body = appendRecordLines(body, st, oldRecs[st] || "", recs[st]);
+  }
   return fm + body;
 }
-// 在正文「### <阶段>」小节末尾追加一行记录（无该小节则原样返回）
+// 在正文对应阶段小节追加一行记录；兼容 ## / ### 标题。
 function appendStageRecord(body, stageCn, line) {
-  const lines = body.split(/\r?\n/);
-  let start = -1;
-  for (let i = 0; i < lines.length; i++) if (lines[i].trim() === "### " + stageCn) { start = i; break; }
-  if (start < 0) return body;
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) if (/^#{2,3}\s/.test(lines[i])) { end = i; break; }
-  let insert = start + 1;
-  for (let i = end - 1; i > start; i--) { if (lines[i].trim() !== "") { insert = i + 1; break; } }
-  lines.splice(insert, 0, line);
-  return lines.join("\n");
+  if (!line || body.includes(line)) return body;
+  return appendRecordLines(body, stageCn, "", line);
+}
+// 判断灵感条目是否需要写回磁盘（忽略文件路径，只比较内容字段）。
+export function inspoChanged(a, b) {
+  if (!a || !b) return true;
+  const A = normalizeInspo(a), B = normalizeInspo(b);
+  const recKey = (r) => Object.keys(r || {}).sort().map((k) => k + ":" + String(r[k] || "")).join("\u0002");
+  return A.title !== B.title
+    || A.tags.join("\u0001") !== B.tags.join("\u0001")
+    || A.desc !== B.desc
+    || A.col !== B.col
+    || A.created !== B.created
+    || !!A.starred !== !!B.starred
+    || A.launched !== B.launched
+    || recKey(A.records) !== recKey(B.records);
 }
 // 灵感文件路径（目录内按 可读标题__id 命名，避开 Obsidian 非法字符）
 export function inspFilePath(dir, id, title) {
